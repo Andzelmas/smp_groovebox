@@ -3,6 +3,7 @@
 A terminal-based CLAP/LV2 instrument rack for Linux, with latency-compensated routing and transport/MIDI-clock sync, built on a UI-independent core.
 
 The main goal was always to separate the UI from the rest of the code.
+
 Developers can use the code to create their own projects for Raspberry Pi or other Linux machines.
 
 ## What it will be once out of early development
@@ -10,13 +11,18 @@ A hackable linux groovebox engine for DIY hardware and custom interfaces.
 
 ## What is there
 A native Linux C engine that hosts CLAP and LV2 plugins.
+
 There is latency compensation, MIDI clock and transport sync, plugin GUI windows, presets and song files.
+
 There is also a builtin synth - it is very minimalistic at this stage and uses oscillator lookup table code by Nigel Redmon here https://www.earlevel.com/main/2012/05/25/a-wavetable-oscillator-the-code/
+
 The lv2 plugin loader uses adapted jalv lv2 host code by David Robillard, check it out here https://gitlab.com/drobilla/jalv
+
 The builtin sampler is a placeholder for one at this moment, not truly a sampler.
 
 ## What is missing
 Right now this is still in early development.
+
 Code refactors will happen and can break your project code.
 
 To leave the "early development stage" the smp_groovebox needs:
@@ -32,7 +38,9 @@ The code already separates the ui layer from everything else, though the Sequenc
 ### Dependencies: jack2, libsndfile, lilv, clap
 ### Then
 Command "make build_release"
+
 Make sure jack2 is running (or pipewire jack)
+
 Run smp_grvbx, that is now in the build/ directory
 
 
@@ -53,6 +61,7 @@ Change to the settings needs a restart.
 Paths "~" are expanded to the home directory. 
 
 Usually relative paths work, if appropriate directory is set. 
+
 The relative path will be relative to that "appropriate directory" or the settings.json file.
 
 ##### parameter general settings
@@ -121,6 +130,7 @@ user parameter changes will not be loaded unless "load" is set to true
 Where to save the clap plugin presets made with "Save preset", a folder per plugin inside.
 
 Defaults to $XDG_DATA_HOME/smp_groovebox/clap_presets, or ~/.local/share/smp_groovebox/clap_presets without XDG_DATA_HOME. 
+
 "" turns saving clap presets off.
 
 ##### song settings
@@ -138,6 +148,7 @@ song_dir - Where songs typed with a relative path are saved and loaded from. Def
 template - A song the app loads at the start and on "New song", "" (the default) for none - the app then starts with an empty song.
 
 A template is loaded like any song, but it does not become the current song, so "Save song" with an empty path never writes over it. 
+
 To change the template, save to its path on purpose.
 
 ##### basic settings.json example
