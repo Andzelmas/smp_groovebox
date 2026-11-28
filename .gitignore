@@ -1,5 +1,5 @@
-compile_commands.json
-tags
 task_list.md
-.cache/
+tags
 build/
+.cache/
+compile_commands.json
