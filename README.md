@@ -204,4 +204,4 @@ A plugin that is not installed, a sample file that is gone or a port of another 
 
 The json can be edited by hand: a plugin's "id" only ties it to its state and its connections inside one file, the app numbers them again on every save.
 
-## Maintained and Written by Vidmantas Brukstus
+#### Maintained and Written by Vidmantas Brukstus
