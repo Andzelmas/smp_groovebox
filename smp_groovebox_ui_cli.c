@@ -19,8 +19,8 @@
 #define VIEW_ROWS 21
 
 #define STATES_COUNT 2 // how many states on this program
-#define ACTION_SOURCES_COUNT 10 // contexts whose actions are gathered: hovered + ContexIds up to root Context
-#define MAX_ACTION_CANDIDATES (UI_NAV_CONTEXT_ACTIONS_MAX * ACTION_SOURCES_COUNT)
+// digit 0: the hovered context, 1..9: root down the path to the current one
+#define ACTION_LISTS_COUNT 10
 // while waiting for a key, pull fresh data from the ui_layer this often (ms)
 #define INPUT_WAIT_TICK_MS 30
 // helper_input_wait result when the screen has to be drawn again - not a key
@@ -38,22 +38,15 @@ typedef struct _views_sync{
     int wake_fd;
 } VIEWS_SYNC;
 
-// an action still reachable this drill round, plus where in its own label the
-// next letter search should resume from if it survives another narrow.
-typedef struct _action_candidate{
-    UI_NAV_ACTION entry;
-    size_t label_pos;   // resume position for the NEXT round's letter search
-    size_t letter_pos;  // where in the label THIS round's letter was found
-    char letter;         // this round's activation key, '\0' = unreachable
-                         // (disabled action, or its label ran out of letters)
-} ACTION_CANDIDATE;
+// one context's actions and the key that picks each
+typedef struct _action_list{
+    UI_NAV_ACTION actions[UI_NAV_CONTEXT_ACTIONS_MAX];
+    char keys[UI_NAV_CONTEXT_ACTIONS_MAX];
+    size_t count;
+} ACTION_LIST;
 
 struct termios orig_termios;
 struct termios raw_termios;
-
-// reserved letters for navigation. Only enforced while picking round-0
-// letters (see helper_action_candidates_assign_letters) 
-static char reserved_letters[] = {'-','+','j','k','h','l','q', '\0'};
 
 static void disableRawMode() {
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_termios);
@@ -86,7 +79,7 @@ enum UiPurpose{
 
 // navigation modes
 // standard - where standard hjkl navigation works
-// action - where the user started selecting an action for a context
+// action - an action list is open, its letters pick an action
 // list - an action's argument is being picked from a live list
 enum Ui_Modes{
     UI_MODE_STANDARD = 1,
@@ -94,128 +87,6 @@ enum Ui_Modes{
     UI_MODE_LIST = 3
 };
 
-// pure: for each candidate, pick the round's activation letter by scanning
-// its label from label_pos onward for the first usable character. Disabled
-// actions, and a label with nothing left to try from label_pos, get letter
-// '\0' (never reachable by a keypress). Several candidates CAN land on the
-// same letter in one round by design - a matching keypress narrows to that
-// group and this function runs again for just them, continuing each one's
-// scan from just past the letter that matched (see
-// helper_action_candidates_filter_matching).
-static void helper_action_candidates_assign_letters(ACTION_CANDIDATE *candidates,
-                                                     size_t count,
-                                                     bool respect_nav_keys) {
-    if (!candidates)
-        return;
-    for (size_t i = 0; i < count; i++) {
-        ACTION_CANDIDATE *cand = &candidates[i];
-        cand->letter = '\0';
-        if (!cand->entry.action.enabled)
-            continue;
-        const char *label = cand->entry.action.label;
-        if (!label)
-            continue;
-        size_t len = strlen(label);
-        for (size_t j = cand->label_pos; j < len; j++) {
-            char cur_char = label[j];
-            if (respect_nav_keys && strchr(reserved_letters, cur_char))
-                continue;
-            cand->letter = cur_char;
-            cand->letter_pos = j;
-            break;
-        }
-    }
-}
-
-// keep only the candidates whose current letter == key, compacting the
-// array in place; advances each survivor's label_pos to just past the
-// letter that matched, ready for the next assign_letters call. Returns how
-// many survived. On 0 matches, candidates/*count are left untouched - there
-// is nothing to narrow, the caller decides what an unmatched key means.
-static size_t helper_action_candidates_filter_matching(ACTION_CANDIDATE *candidates,
-                                                        size_t *count, char key) {
-    if (!candidates || !count)
-        return 0;
-
-    size_t matched = 0;
-    for (size_t i = 0; i < *count; i++) {
-        if (candidates[i].letter != '\0' && candidates[i].letter == key)
-            matched++;
-    }
-    if (matched == 0)
-        return 0;
-
-    size_t insert_idx = 0;
-    for (size_t i = 0; i < *count; i++) {
-        if (candidates[i].letter == '\0' || candidates[i].letter != key)
-            continue;
-        ACTION_CANDIDATE survivor = candidates[i];
-        survivor.label_pos = survivor.letter_pos + 1;
-        candidates[insert_idx] = survivor;
-        insert_idx++;
-    }
-    *count = insert_idx;
-    return insert_idx;
-}
-
-// no candidate has a letter left: their labels are typed out in full
-static bool helper_action_candidates_spelled_out(const ACTION_CANDIDATE *candidates,
-                                                 size_t count) {
-    for (size_t i = 0; i < count; i++) {
-        if (candidates[i].letter != '\0')
-            return false;
-    }
-    return true;
-}
-
-// drop any candidate whose context vanished since it was gathered (a
-// structural change landed between drill rounds - unlikely in this
-// single-user cli, but cheap to guard against). Returns the surviving count.
-static size_t helper_action_candidates_revalidate(UI_LAYER *ui_layer,
-                                                   ACTION_CANDIDATE *candidates,
-                                                   size_t count) {
-    if (!candidates)
-        return 0;
-    size_t insert_idx = 0;
-    for (size_t i = 0; i < count; i++) {
-        if (!ui_layer_context_valid(ui_layer, candidates[i].entry.context))
-            continue;
-        if (insert_idx != i)
-            candidates[insert_idx] = candidates[i];
-        insert_idx++;
-    }
-    return insert_idx;
-}
-
-// is the context among the canditates
-// in other words does the context have any actions (will return true if has disabled actions)
-static bool helper_action_canditates_has_source(ACTION_CANDIDATE* canditates, size_t count, ContextId context){
-    if(!canditates || count == 0)
-        return false;
-
-    for(size_t i = 0; i < count; i ++){
-        ACTION_CANDIDATE cur_canditate = canditates[i];
-        if(cur_canditate.entry.context == context){
-            return true;
-        }
-    }
-
-    return false;
-}
-
-static void helper_string_print_underline(const char* string, char char_underline){
-    if(!string)return;
-
-    for(size_t i = 0; i < strlen(string); i++){
-        char cur_char = string[i];
-        if(cur_char == char_underline){
-            printf("\033[4m%c\033[24m", cur_char);
-        }
-        else{
-            printf("%c", cur_char);
-        }
-    }
-}
 
 // the list's name, then whatever narrows it: "Connect to (system, connected)"
 static void helper_list_title(const UI_NAV_LIST_ROWS *rows, const char *name,
@@ -291,6 +162,82 @@ static void helper_action_result_msg(DataActionResult result, const char *label,
 
 static const char *helper_action_label(const DataAction *action) {
     return action->label ? action->label : "action";
+}
+
+// each action gets the first free letter of its label, else any free letter.
+// Disabled actions keep theirs, so the other keys do not shift
+static void helper_action_list_assign_keys(ACTION_LIST *list) {
+    bool taken[26] = {false};
+    for (size_t i = 0; i < list->count; i++) {
+        char key = '\0';
+        const char *label = list->actions[i].action.label;
+        for (size_t j = 0; label && label[j] && !key; j++) {
+            int c = tolower((unsigned char)label[j]);
+            if (c >= 'a' && c <= 'z' && !taken[c - 'a'])
+                key = (char)c;
+        }
+        for (int c = 'a'; c <= 'z' && !key; c++) {
+            if (!taken[c - 'a'])
+                key = (char)c;
+        }
+        if (key)
+            taken[key - 'a'] = true;
+        list->keys[i] = key;
+    }
+}
+
+static void helper_action_list_fill(UI_LAYER *ui_layer, ContextId context,
+                                    ACTION_LIST *list) {
+    list->count = ui_nav_actions_gather(ui_layer, context, list->actions,
+                                        UI_NAV_CONTEXT_ACTIONS_MAX);
+    helper_action_list_assign_keys(list);
+}
+
+// lists[0] for hovered, lists[1] for the root and on down to current. Levels
+// deeper than the last digit get no list
+static void helper_action_lists_gather(UI_LAYER *ui_layer, ContextId hovered,
+                                       ContextId current,
+                                       ACTION_LIST lists[ACTION_LISTS_COUNT]) {
+    for (size_t d = 0; d < ACTION_LISTS_COUNT; d++)
+        lists[d].count = 0;
+    helper_action_list_fill(ui_layer, hovered, &lists[0]);
+
+    size_t depth = 0;
+    for (ContextId cx = current; ui_layer_context_valid(ui_layer, cx);
+         cx = ui_layer_context_parent_return(ui_layer, cx))
+        depth++;
+    ContextId cx = current;
+    for (size_t d = depth; d > 0; d--) {
+        if (d < ACTION_LISTS_COUNT)
+            helper_action_list_fill(ui_layer, cx, &lists[d]);
+        cx = ui_layer_context_parent_return(ui_layer, cx);
+    }
+}
+
+// open: the list picked in action mode, the others are dimmed then. SIZE_MAX
+// when none is
+static void helper_action_lists_render(UI_LAYER *ui_layer,
+                                       const ACTION_LIST lists[ACTION_LISTS_COUNT],
+                                       size_t open) {
+    for (size_t d = 0; d < ACTION_LISTS_COUNT; d++) {
+        const ACTION_LIST *list = &lists[d];
+        UI_NAV_CONTEXT_INFO info;
+        if (list->count == 0 ||
+            !ui_nav_context_info_get(ui_layer, list->actions[0].context, &info))
+            continue;
+        printf("%s\n%zu_%s: ", d == open ? "\e[22m" : "", d, info.name);
+        for (size_t i = 0; i < list->count; i++) {
+            const DataAction *action = &list->actions[i].action;
+            printf("\e[4m%c\e[24m_%s", list->keys[i], helper_action_label(action));
+            if (action->active)
+                printf(" (on)");
+            if (!action->enabled)
+                printf(" (disabled)");
+            printf("  ");
+        }
+        if (d == open)
+            printf("\e[2m");
+    }
 }
 
 // read the line typed for spec in cooked mode, without its newline. The whole
@@ -374,8 +321,8 @@ static void helper_action_do_adjust_value(UI_LAYER *ui_layer, const UI_NAV_ACTIO
     helper_action_result_msg(ui_nav_action_run_adjust(ui_layer, chosen, (int)steps, NULL),
                              label, msg, msg_cap);
 }
-// adjust value (of a parameter for example), directly. Not through action
-// drilling. msg stays as it was when context has no adjust action
+// adjust value (of a parameter for example) directly, without opening an
+// action list. msg stays as it was when context has no adjust action
 static void helper_action_do_adjust_value_direct(UI_LAYER *ui_layer, ContextId context,
                                                  int adjust_value, char *msg,
                                                  size_t msg_cap) {
@@ -637,10 +584,9 @@ int main() {
 
     // initial navigation mode
     size_t ui_nav_mode = UI_MODE_STANDARD;
-    // action candidates for the current drill round. Only meaningful while
-    // ui_nav_mode == UI_MODE_ACTION; UI_MODE_STANDARD rebuilds this fresh
-    ACTION_CANDIDATE candidates[MAX_ACTION_CANDIDATES] = {0};
-    size_t candidate_count = 0;
+    ACTION_LIST action_lists[ACTION_LISTS_COUNT];
+    // the action list picked while ui_nav_mode == UI_MODE_ACTION
+    size_t action_list_open = 0;
     // result of the last resolved action, shown once at the top of the frame
     char action_status_msg[128] = {0};
     // the list being browsed while ui_nav_mode == UI_MODE_LIST
@@ -735,110 +681,29 @@ int main() {
         // --------------------------------------------------
         // Actions for the state_main
 
-        // action candidates: either keep drilling the previous round
-        // (revalidating first, in case something acted on disappeared
-        // between rounds) or, in standard mode, rebuild round 0 fresh
         ContextId state_current_context_hovered = ui_nav_purpose_context(
             state_main, state_main_context_current, UI_PURPOSE_HOVERED);
-        // collect the ContextIds that can have actions - from hovered up to root
-        ContextId action_sources[ACTION_SOURCES_COUNT] = {0};
-        size_t action_idx_counted = 0;
-        // find the ContextIds from the current context, travelling up until the root ContextId
-        ContextId action_cx_curr = state_main_context_current;
-        for(size_t action_idx = 0; action_idx < ACTION_SOURCES_COUNT; action_idx++){
-            // always add the hovered id
-            if(action_idx == 0){
-                action_sources[action_idx] = state_current_context_hovered;
-                action_idx_counted += 1;
-                continue;
-            }
-            action_sources[action_idx] = action_cx_curr;
-            action_idx_counted += 1;
-            ContextId action_cx_parent = ui_layer_context_parent_return(ui_layer, action_cx_curr);
-            if(!ui_layer_context_valid(ui_layer, action_cx_parent))
-                break;
-            action_cx_curr = action_cx_parent;
-        }
-        bool need_gather = true;
-        if (ui_nav_mode == UI_MODE_ACTION) {
-            candidate_count = helper_action_candidates_revalidate(
-                ui_layer, candidates, candidate_count);
-            if (candidate_count > 0)
-                need_gather = false;
-            else
-                ui_nav_mode = UI_MODE_STANDARD;
-        }
-        if (need_gather) {
-            UI_NAV_ACTION gathered[MAX_ACTION_CANDIDATES];
-            candidate_count = 0;
-            for (size_t i = 0; i < action_idx_counted; i++)
-                candidate_count += ui_nav_actions_gather(
-                    ui_layer, action_sources[i], gathered + candidate_count,
-                    MAX_ACTION_CANDIDATES - candidate_count);
-            for (size_t i = 0; i < candidate_count; i++)
-                candidates[i] = (ACTION_CANDIDATE){.entry = gathered[i]};
-            helper_action_candidates_assign_letters(candidates, candidate_count,
-                                                    true);
-        }
-        // show(print) possible actions for the current drill round
+        helper_action_lists_gather(ui_layer, state_current_context_hovered,
+                                   state_main_context_current, action_lists);
+        if (ui_nav_mode == UI_MODE_ACTION &&
+            action_lists[action_list_open].count == 0)
+            ui_nav_mode = UI_MODE_STANDARD;
+
         printf("\n-------------------------------------------------------------"
                "---------------------------------------");
-
-        for (size_t s = 0; s < action_idx_counted; s++) {
-            ContextId src = action_sources[s];
-            UI_NAV_CONTEXT_INFO src_info;
-            if (!ui_nav_context_info_get(ui_layer, src, &src_info))
-                continue;
-            if (!helper_action_canditates_has_source(candidates, candidate_count,
-                                                    src))
-                continue;
-            printf("\n");
-            printf("%s: ", src_info.name);
-            for (size_t i = 0; i < candidate_count; i++) {
-                if (candidates[i].entry.context != src)
-                    continue;
-                if (ui_nav_mode == UI_MODE_ACTION)
-                    printf("\e[22m");
-                printf("-");
-                helper_string_print_underline(candidates[i].entry.action.label,
-                                              candidates[i].letter);
-                printf("-");
-                if (candidates[i].entry.action.active)
-                    printf(" (on)");
-                if (!candidates[i].entry.action.enabled)
-                    printf(" (disabled)");
-                printf(" ");
-                if (ui_nav_mode == UI_MODE_ACTION)
-                    printf("\e[2m");
-            }
-        }
+        helper_action_lists_render(
+            ui_layer, action_lists,
+            ui_nav_mode == UI_MODE_ACTION ? action_list_open : SIZE_MAX);
         printf("\n");
         printf("-------------------------------------------------------------"
                "---------------------------------------\n");
 
-        // show the state_root info
-        printf("\n");
-        UI_NAV_CONTEXT_INFO cx_root_info;
-        if(ui_nav_context_info_get(ui_layer, id_root, &cx_root_info)){
-            UI_NAV_CHILDREN chldr;
-            UI_WINDOWING_SOURCE src = ui_nav_children_source(ui_layer, id_root, &chldr);
-            for(size_t i = 0; i < cx_root_info.child_count; i++){
-                // don't show hidden children
-                if(!ui_windowing_is_shown(&src, i))
-                    continue;
-                ContextId root_child =
-                    ui_layer_context_child_at(ui_layer, id_root, i);
-                UI_NAV_CONTEXT_INFO cx_root_child_info;
-                if (ui_nav_context_info_get(ui_layer, root_child,
-                                            &cx_root_child_info)) {
-                    printf("| %lu_%s |", i, cx_root_child_info.name);
-                }
-            }
-            printf("\n");
-        }
-
         // system messages
-        printf("\nNavigate with h,j,k,l. Change param values with -/+\n");
+        if (ui_nav_mode == UI_MODE_ACTION)
+            printf("\nPick an action with its letter, another list with 0-9, ESC back\n");
+        else
+            printf("\nNavigate with h,j,k,l. Change param values with -/+. "
+                   "Open actions with 0-9\n");
         printf("\nMessages:\n");
         if (action_status_msg[0])
             printf("%s\n", action_status_msg);
@@ -853,79 +718,71 @@ int main() {
         unsigned int exit = 0;
 
         if (input == '\e') {
-            // cancel any drill in progress, back to standard navigation
             ui_nav_mode = UI_MODE_STANDARD;
-            candidate_count = 0;
             action_status_msg[0] = '\0';
-        } else {
-            size_t matches = helper_action_candidates_filter_matching(
-                candidates, &candidate_count, (char)input);
-            if (matches > 1) {
-                helper_action_candidates_assign_letters(candidates,
-                                                        candidate_count, false);
-                // one label on several contexts: the nearest one's, the
-                // candidates go from hovered up to root
-                if (helper_action_candidates_spelled_out(candidates,
-                                                         candidate_count))
-                    matches = 1;
+        } else if (input >= '0' && input <= '9') {
+            size_t digit = (size_t)(input - '0');
+            if (action_lists[digit].count > 0) {
+                action_list_open = digit;
+                ui_nav_mode = UI_MODE_ACTION;
             }
-            if (matches == 1) {
+        } else if (ui_nav_mode == UI_MODE_ACTION) {
+            const ACTION_LIST *list = &action_lists[action_list_open];
+            for (size_t i = 0; i < list->count; i++) {
+                if (list->keys[i] != input)
+                    continue;
+                const UI_NAV_ACTION *chosen = &list->actions[i];
+                if (!chosen->action.enabled) {
+                    snprintf(action_status_msg, sizeof(action_status_msg),
+                             "%s: disabled.", helper_action_label(&chosen->action));
+                    break;
+                }
                 ContextId scope_from =
                     ui_layer_context_valid(ui_layer,
                                            state_current_context_hovered)
                         ? state_current_context_hovered
                         : state_main_context_current;
                 bool listing = helper_action_resolve(
-                    ui_layer, &candidates[0].entry, scope_from, &list_session,
+                    ui_layer, chosen, scope_from, &list_session,
                     action_status_msg, sizeof(action_status_msg));
-                candidate_count = 0;
                 ui_nav_mode = listing ? UI_MODE_LIST : UI_MODE_STANDARD;
-            } else if (matches > 1) {
-                ui_nav_mode = UI_MODE_ACTION;
-            } else if (ui_nav_mode == UI_MODE_STANDARD) {
-                // not an action letter this round - ordinary navigation.
-                // nothing matched, so candidates/candidate_count are
-                // untouched (still this frame's round-0 set).
-                switch (input) {
-                    // change the parameter value directly with - and +, without
-                    // action drilling
-                case '-':
-                    helper_action_do_adjust_value_direct(
-                        ui_layer, state_current_context_hovered, -1,
-                        action_status_msg, sizeof(action_status_msg));
-                    break;
-                case '+':
-                    helper_action_do_adjust_value_direct(
-                        ui_layer, state_current_context_hovered, 1,
-                        action_status_msg, sizeof(action_status_msg));
-                    break;
-
-                case 'j':
-                    state_main_hovered_idx = ui_nav_purpose_step(
-                        ui_layer, state_main, state_main_context_current,
-                        UI_PURPOSE_HOVERED, state_main_hovered_idx, 1, true, true);
-                    break;
-                case 'k':
-                    state_main_hovered_idx = ui_nav_purpose_step(
-                        ui_layer, state_main, state_main_context_current,
-                        UI_PURPOSE_HOVERED, state_main_hovered_idx, 1, false, true);
-                    break;
-                case 'l':
-                    ui_nav_context_enter(ui_layer, state_main, id_root,
-                                         UI_PURPOSE_CURRENT, UI_PURPOSE_HOVERED);
-                    break;
-                case 'h':
-                    ui_nav_context_exit(ui_layer, state_main, id_root,
-                                        UI_PURPOSE_CURRENT);
-                    break;
-                case 'q':
-                    exit = 1;
-                    break;
-                }
+                break;
             }
-            // else: ui_nav_mode == UI_MODE_ACTION and the key matched
-            // nothing - navigation is disabled here, so it is simply
-            // ignored; candidates/letters stay exactly as they were.
+        } else {
+            switch (input) {
+            case '-':
+                helper_action_do_adjust_value_direct(
+                    ui_layer, state_current_context_hovered, -1,
+                    action_status_msg, sizeof(action_status_msg));
+                break;
+            case '+':
+                helper_action_do_adjust_value_direct(
+                    ui_layer, state_current_context_hovered, 1,
+                    action_status_msg, sizeof(action_status_msg));
+                break;
+
+            case 'j':
+                state_main_hovered_idx = ui_nav_purpose_step(
+                    ui_layer, state_main, state_main_context_current,
+                    UI_PURPOSE_HOVERED, state_main_hovered_idx, 1, true, true);
+                break;
+            case 'k':
+                state_main_hovered_idx = ui_nav_purpose_step(
+                    ui_layer, state_main, state_main_context_current,
+                    UI_PURPOSE_HOVERED, state_main_hovered_idx, 1, false, true);
+                break;
+            case 'l':
+                ui_nav_context_enter(ui_layer, state_main, id_root,
+                                     UI_PURPOSE_CURRENT, UI_PURPOSE_HOVERED);
+                break;
+            case 'h':
+                ui_nav_context_exit(ui_layer, state_main, id_root,
+                                    UI_PURPOSE_CURRENT);
+                break;
+            case 'q':
+                exit = 1;
+                break;
+            }
         }
 
         if (exit == 1)
