@@ -19,6 +19,7 @@
 // string functions
 #include "contexts/clap_plugins.h"
 #include "contexts/plugins.h"
+#include "contexts/sequencer.h"
 #include "types.h"
 #include "util_funcs/string_funcs.h"
 // math helper functions
@@ -41,6 +42,8 @@
 #define PARAM_CONFIG_KIND_SYNTH_OSC "synth_osc"
 #define PARAM_CONFIG_KIND_SAMPLER "sampler"
 #define PARAM_CONFIG_KIND_TRK "trk"
+#define PARAM_CONFIG_KIND_SEQ_TRACK "seq_track"
+#define PARAM_CONFIG_KIND_SEQ_CLIP "seq_clip"
 
 typedef struct _app_info {
     // the smapler data
@@ -63,6 +66,8 @@ typedef struct _app_info {
     CLAP_PLUG_INFO *clap_plug_data;
     // built in synth data
     SYNTH_DATA *synth_data;
+    // the sequencer's tracks and clips
+    SEQUENCER *seq;
     // control struct for sys messages between [audio-thread] and [main-thread]
     // (stop all processes and send messages for this context)
     CXCONTROL *control_data;
@@ -98,6 +103,8 @@ typedef struct _app_info {
     uint32_t smp_uid_seen;
     uint32_t lv2_uid_seen;
     uint32_t clap_uid_seen;
+    uint32_t seq_track_uid_seen;
+    uint32_t seq_clip_uid_seen;
     // saves and loads the whole song
     SONG *song;
 } APP_INFO;
@@ -139,6 +146,7 @@ static int clean_memory(APP_INFO *app_data) {
     // clean the synth memory
     if (app_data->synth_data)
         synth_clean_memory(app_data->synth_data);
+    seq_clean(app_data->seq);
     // the contexts destroyed their windows
     hwin_sys_clean(app_data->hwin);
 
@@ -276,6 +284,8 @@ enum {
     // never a context: groups ports of other programs, so their group_key
     // cannot land on an owner's ContextId
     DATA_NS_JACK_CLIENT = 8,
+    DATA_NS_SEQ_TRACK = 9,
+    DATA_NS_SEQ_CLIP = 10,
 };
 
 // mask for everything below the namespace byte (56 bits). MAKE_ID keeps all
@@ -295,6 +305,7 @@ enum {
     SID_CLAP_PLUGINS,
     SID_SYNTH,
     SID_TRK,
+    SID_SEQUENCER,
 };
 
 /* DataListId composition mirrors ContextId. A namespace is one key space for
@@ -1578,10 +1589,259 @@ static const DataOps synth_ops = {
     .name = synth_name,
 };
 
+// DataAction.id of the Sequencer's COMMAND, and of a track's
+enum {
+    SEQ_ACTION_ADD_TRACK = 0,
+};
+enum {
+    TRACK_ACTION_ADD_CLIP = 0,
+};
+
+// a sequencer clip. user_data is the handle from seq_clip_handle
+static PRM_CONTAIN *cx_clip_params(void *user_data) {
+    SEQUENCER *seq;
+    int clip;
+    if (!seq_clip_resolve(user_data, &seq, &clip))
+        return NULL;
+    return seq_clip_params(seq, clip);
+}
+static ContextId cx_clip_id(void *user_data) {
+    SEQUENCER *seq;
+    int clip;
+    if (!seq_clip_resolve(user_data, &seq, &clip))
+        return MAKE_ID(DATA_NS_SEQ_CLIP, 0);
+    return MAKE_ID(DATA_NS_SEQ_CLIP, seq_clip_uid(seq, clip));
+}
+static const char *cx_clip_name(void *user_data) {
+    SEQUENCER *seq;
+    int clip;
+    if (!seq_clip_resolve(user_data, &seq, &clip))
+        return NULL;
+    return seq_clip_name(seq, clip);
+}
+static size_t cx_clip_child_count(void *user_data) {
+    return cx_param_level_count(cx_clip_params(user_data), 0);
+}
+static bool cx_clip_child_at(void *user_data, size_t idx, DataObject *out) {
+    return cx_param_level_at(cx_clip_params(user_data), 0, idx, out);
+}
+static size_t cx_clip_action_list(void *user_data, void *root_user_data,
+                                  DataAction *out, size_t cap) {
+    (void)user_data;
+    if (!out)
+        return 0;
+    size_t n = 0;
+    if (n < cap)
+        out[n++] = (DataAction){
+            .type = DATA_ACTION_REMOVE,
+            .label = "Remove",
+            .tooltip = "Remove this clip",
+            .enabled = true,
+            .style = DATA_ACTION_STYLE_DANGEROUS,
+        };
+    if (n < cap)
+        out[n++] = app_param_config_reload_action(root_user_data);
+    return n;
+}
+static DataActionResult cx_clip_action_do(void *user_data, void *root_user_data,
+                                          const DataActionReq *req,
+                                          ContextId *out_new) {
+    (void)out_new;
+    SEQUENCER *seq;
+    int clip;
+    if (!req || !seq_clip_resolve(user_data, &seq, &clip))
+        return DATA_ACTION_ERR_INVALID;
+    if (req->type == DATA_ACTION_REFRESH)
+        return app_param_config_reload(root_user_data,
+                                       seq_clip_params(seq, clip),
+                                       PARAM_CONFIG_KIND_SEQ_CLIP, "");
+    if (req->type != DATA_ACTION_REMOVE)
+        return DATA_ACTION_ERR_INVALID;
+    return seq_clip_remove(seq, clip) == 0 ? DATA_ACTION_OK
+                                           : DATA_ACTION_ERR_DATA;
+}
+static const DataOps cx_clip_ops = {
+    .capabilities = DATA_CAP_NAME | DATA_CAP_CHILDREN | DATA_CAP_ACTIONS,
+    .id = cx_clip_id,
+    .name = cx_clip_name,
+    .child_count = cx_clip_child_count,
+    .child_at = cx_clip_child_at,
+    .action_list = cx_clip_action_list,
+    .action_do = cx_clip_action_do,
+};
+
+// a sequencer track: its params, then its clips. user_data is the handle from
+// seq_track_handle
+static ContextId cx_track_id(void *user_data) {
+    SEQUENCER *seq;
+    int track;
+    if (!seq_track_resolve(user_data, &seq, &track))
+        return MAKE_ID(DATA_NS_SEQ_TRACK, 0);
+    return MAKE_ID(DATA_NS_SEQ_TRACK, seq_track_uid(seq, track));
+}
+static const char *cx_track_name(void *user_data) {
+    SEQUENCER *seq;
+    int track;
+    if (!seq_track_resolve(user_data, &seq, &track))
+        return NULL;
+    return seq_track_name(seq, track);
+}
+static size_t cx_track_child_count(void *user_data) {
+    SEQUENCER *seq;
+    int track;
+    if (!seq_track_resolve(user_data, &seq, &track))
+        return 0;
+    return cx_param_level_count(seq_track_params(seq, track), 0) +
+           seq_clip_count(seq, track);
+}
+static bool cx_track_child_at(void *user_data, size_t idx, DataObject *out) {
+    SEQUENCER *seq;
+    int track;
+    if (!seq_track_resolve(user_data, &seq, &track))
+        return false;
+    PRM_CONTAIN *params = seq_track_params(seq, track);
+    size_t param_count = cx_param_level_count(params, 0);
+    if (idx < param_count)
+        return cx_param_level_at(params, 0, idx, out);
+    void *clip = seq_clip_handle(
+        seq, seq_clip_at(seq, track, (unsigned int)(idx - param_count)));
+    if (!clip)
+        return false;
+    out->ops = &cx_clip_ops;
+    out->user_data = clip;
+    return true;
+}
+static size_t cx_track_action_list(void *user_data, void *root_user_data,
+                                   DataAction *out, size_t cap) {
+    (void)user_data;
+    if (!out)
+        return 0;
+    size_t n = 0;
+    if (n < cap)
+        out[n++] = (DataAction){
+            .type = DATA_ACTION_COMMAND,
+            .id = TRACK_ACTION_ADD_CLIP,
+            .label = "Add clip",
+            .tooltip = "Add an empty clip to this track",
+            .enabled = true,
+            .style = DATA_ACTION_STYLE_NORMAL,
+        };
+    if (n < cap)
+        out[n++] = (DataAction){
+            .type = DATA_ACTION_REMOVE,
+            .label = "Remove",
+            .tooltip = "Remove this track and its clips",
+            .enabled = true,
+            .style = DATA_ACTION_STYLE_DANGEROUS,
+        };
+    if (n < cap)
+        out[n++] = app_param_config_reload_action(root_user_data);
+    return n;
+}
+static DataActionResult cx_track_action_do(void *user_data,
+                                           void *root_user_data,
+                                           const DataActionReq *req,
+                                           ContextId *out_new) {
+    SEQUENCER *seq;
+    int track;
+    if (!req || !seq_track_resolve(user_data, &seq, &track))
+        return DATA_ACTION_ERR_INVALID;
+    if (req->type == DATA_ACTION_REFRESH)
+        return app_param_config_reload(root_user_data,
+                                       seq_track_params(seq, track),
+                                       PARAM_CONFIG_KIND_SEQ_TRACK, "");
+    if (req->type == DATA_ACTION_REMOVE)
+        return seq_track_remove(seq, track) == 0 ? DATA_ACTION_OK
+                                                 : DATA_ACTION_ERR_DATA;
+    if (req->type != DATA_ACTION_COMMAND || req->id != TRACK_ACTION_ADD_CLIP)
+        return DATA_ACTION_ERR_INVALID;
+    uint32_t uid = seq_clip_add(seq, track);
+    if (uid == 0)
+        return DATA_ACTION_ERR_DATA;
+    if (out_new)
+        *out_new = MAKE_ID(DATA_NS_SEQ_CLIP, uid);
+    return DATA_ACTION_OK;
+}
+// its node's ports group under it
+static const DataOps cx_track_ops = {
+    .capabilities = DATA_CAP_NAME | DATA_CAP_CHILDREN | DATA_CAP_ACTIONS |
+                    DATA_CAP_GROUP,
+    .id = cx_track_id,
+    .group_key = cx_track_id,
+    .name = cx_track_name,
+    .child_count = cx_track_child_count,
+    .child_at = cx_track_child_at,
+    .action_list = cx_track_action_list,
+    .action_do = cx_track_action_do,
+};
+
+// the sequencer's tracks. user_data is SEQUENCER*
+static size_t sequencer_child_count(void *user_data) {
+    return seq_track_count((SEQUENCER *)user_data);
+}
+static bool sequencer_child_at(void *user_data, size_t idx, DataObject *out) {
+    SEQUENCER *seq = (SEQUENCER *)user_data;
+    void *track = seq_track_handle(seq, seq_track_at(seq, (unsigned int)idx));
+    if (!track)
+        return false;
+    out->ops = &cx_track_ops;
+    out->user_data = track;
+    return true;
+}
+static const char *sequencer_name(void *user_data) {
+    (void)user_data;
+    return SEQUENCER_NAME;
+}
+static ContextId sequencer_id(void *user_data) {
+    (void)user_data;
+    return MAKE_ID(DATA_NS_SINGLETON, SID_SEQUENCER);
+}
+static size_t sequencer_action_list(void *user_data, void *root_user_data,
+                                    DataAction *out, size_t cap) {
+    (void)user_data;
+    (void)root_user_data;
+    if (!out || cap < 1)
+        return 0;
+    out[0] = (DataAction){
+        .type = DATA_ACTION_COMMAND,
+        .id = SEQ_ACTION_ADD_TRACK,
+        .label = "Add track",
+        .tooltip = "Add a track with a MIDI out",
+        .enabled = true,
+        .style = DATA_ACTION_STYLE_NORMAL,
+    };
+    return 1;
+}
+static DataActionResult sequencer_action_do(void *user_data,
+                                            void *root_user_data,
+                                            const DataActionReq *req,
+                                            ContextId *out_new) {
+    (void)root_user_data;
+    SEQUENCER *seq = (SEQUENCER *)user_data;
+    if (!seq || !req || req->type != DATA_ACTION_COMMAND ||
+        req->id != SEQ_ACTION_ADD_TRACK)
+        return DATA_ACTION_ERR_INVALID;
+    uint32_t uid = seq_track_add(seq);
+    if (uid == 0)
+        return DATA_ACTION_ERR_DATA;
+    if (out_new)
+        *out_new = MAKE_ID(DATA_NS_SEQ_TRACK, uid);
+    return DATA_ACTION_OK;
+}
+static const DataOps sequencer_ops = {
+    .capabilities = DATA_CAP_NAME | DATA_CAP_CHILDREN | DATA_CAP_ACTIONS,
+    .id = sequencer_id,
+    .child_count = sequencer_child_count,
+    .child_at = sequencer_child_at,
+    .name = sequencer_name,
+    .action_list = sequencer_action_list,
+    .action_do = sequencer_action_do,
+};
+
 // root object. user_data is APP_INFO*.
 static size_t root_child_count(void *user_data) {
     (void)user_data;
-    return 5;
+    return 6;
 }
 static bool root_child_at(void *user_data, size_t idx, DataObject *out) {
     APP_INFO *app_data = (APP_INFO *)user_data;
@@ -1607,6 +1867,10 @@ static bool root_child_at(void *user_data, size_t idx, DataObject *out) {
     case 4:
         out->ops = &trk_ops;
         out->user_data = app_data->transport;
+        return true;
+    case 5:
+        out->ops = &sequencer_ops;
+        out->user_data = app_data->seq;
         return true;
     default:
         return false;
@@ -1666,6 +1930,10 @@ static const char *owner_label(APP_INFO *app_data, uint64_t owner_tag,
                 return synth_osc_name(osc);
         }
         break;
+    case DATA_NS_SEQ_TRACK:
+        return seq_track_name(
+            app_data->seq,
+            seq_track_find_uid(app_data->seq, (uint32_t)owner_uid));
     case DATA_NS_SINGLETON:
         // the same names the tree shows for these contexts
         if (owner_uid == SID_SAMPLER)
@@ -2264,6 +2532,13 @@ static DataActionResult app_param_config_reload(APP_INFO *app_data,
                                 PARAM_CONFIG_KIND_CLAP,
                                 clap_plug_plugin_id(plug));
     }
+    // an empty slot has no container
+    for (unsigned int i = 0; i < seq_track_slots(app_data->seq); i++)
+        app_param_config_reread(&reload, seq_track_params(app_data->seq, (int)i),
+                                PARAM_CONFIG_KIND_SEQ_TRACK, "");
+    for (unsigned int i = 0; i < seq_clip_slots(app_data->seq); i++)
+        app_param_config_reread(&reload, seq_clip_params(app_data->seq, (int)i),
+                                PARAM_CONFIG_KIND_SEQ_CLIP, "");
 
     if (reload.missing &&
         !app_param_config_create(app_data->param_config_dir, container,
@@ -2299,6 +2574,7 @@ DataObject app_init(void) {
     app_data->plug_data = NULL;
     app_data->clap_plug_data = NULL;
     app_data->synth_data = NULL;
+    app_data->seq = NULL;
     app_data->is_processing = 0;
     app_data->events = NULL;
     app_data->event_count = 0;
@@ -2314,6 +2590,8 @@ DataObject app_init(void) {
     app_data->smp_uid_seen = 0;
     app_data->lv2_uid_seen = 0;
     app_data->clap_uid_seen = 0;
+    app_data->seq_track_uid_seen = 0;
+    app_data->seq_clip_uid_seen = 0;
     app_data->song = NULL;
 
     const SETTINGS_KEY params_keys[] = {
@@ -2454,6 +2732,11 @@ DataObject app_init(void) {
     app_data->midi_clock = midi_clock_init(
         app_data->graph, app_data->transport, DATA_NS_SINGLETON, SID_TRK);
     if (!app_data->midi_clock) {
+        clean_memory(app_data);
+        return invalid;
+    }
+    app_data->seq = seq_init(app_data->graph, DATA_NS_SEQ_TRACK);
+    if (!app_data->seq) {
         clean_memory(app_data);
         return invalid;
     }
@@ -2682,8 +2965,8 @@ static void app_param_container_update(APP_INFO *app_data,
         app_param_config_sync(app_data, container, kind, id, false);
 }
 
-// every params container. Sample and plugin uids only grow, so one above the
-// newest seen is new; the synth's and Trk's were new in app_init
+// every params container. Sample, plugin, track and clip uids only grow, so
+// one above the newest seen is new; the synth's and Trk's were new in app_init
 static void app_param_containers_update(APP_INFO *app_data) {
     app_param_container_update(app_data,
                                transport_param_container(app_data->transport),
@@ -2736,6 +3019,33 @@ static void app_param_containers_update(APP_INFO *app_data) {
             newest = uid;
     }
     app_data->clap_uid_seen = newest;
+    SEQUENCER *seq = app_data->seq;
+    newest = app_data->seq_track_uid_seen;
+    for (unsigned int i = 0; i < seq_track_slots(seq); i++) {
+        uint32_t uid = seq_track_uid(seq, (int)i);
+        if (uid == 0)
+            continue;
+        app_param_container_update(
+            app_data, seq_track_params(seq, (int)i),
+            MAKE_ID(DATA_NS_SEQ_TRACK, uid), PARAM_CONFIG_KIND_SEQ_TRACK, "",
+            uid > app_data->seq_track_uid_seen);
+        if (uid > newest)
+            newest = uid;
+    }
+    app_data->seq_track_uid_seen = newest;
+    newest = app_data->seq_clip_uid_seen;
+    for (unsigned int i = 0; i < seq_clip_slots(seq); i++) {
+        uint32_t uid = seq_clip_uid(seq, (int)i);
+        if (uid == 0)
+            continue;
+        app_param_container_update(
+            app_data, seq_clip_params(seq, (int)i),
+            MAKE_ID(DATA_NS_SEQ_CLIP, uid), PARAM_CONFIG_KIND_SEQ_CLIP, "",
+            uid > app_data->seq_clip_uid_seen);
+        if (uid > newest)
+            newest = uid;
+    }
+    app_data->seq_clip_uid_seen = newest;
 }
 
 void app_data_update(void *root_user_data) {
@@ -2791,6 +3101,10 @@ void app_data_update(void *root_user_data) {
     if (clap_plug_plugins_is_dirty(app_data->clap_plug_data))
         app_data_push_event(app_data, DATA_EVENT_CHILDREN_CHANGED,
                             MAKE_ID(DATA_NS_SINGLETON, SID_CLAP_PLUGINS));
+    // one flag for tracks and clips - the Sequencer's whole subtree is diffed
+    if (seq_changed(app_data->seq))
+        app_data_push_event(app_data, DATA_EVENT_CHILDREN_CHANGED,
+                            sequencer_id(NULL));
 
     // same, one level down: each params container's own param set
     app_param_containers_update(app_data);
@@ -2851,6 +3165,12 @@ void app_data_update(void *root_user_data) {
         app_data_push_param_changes(
             app_data,
             synth_osc_param_container(synth_osc_return(app_data->synth_data, i)));
+    for (unsigned int i = 0; i < seq_track_slots(app_data->seq); i++)
+        app_data_push_param_changes(app_data,
+                                    seq_track_params(app_data->seq, (int)i));
+    for (unsigned int i = 0; i < seq_clip_slots(app_data->seq); i++)
+        app_data_push_param_changes(app_data,
+                                    seq_clip_params(app_data->seq, (int)i));
 }
 
 void app_stop_and_clean(void *root_user_data) {

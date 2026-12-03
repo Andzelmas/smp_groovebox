@@ -1,0 +1,76 @@
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+#include "../engine/graph.h"
+#include "params.h"
+
+// The sequencer's tracks and their clips. Each kind is a flat store of
+// structs that never move while they live: a new one takes the slot a removed
+// one left, yet comes last in the kind's order. A clip belongs to the track
+// whose uid it holds. uids are unique program-wide and never reused. Knows no
+// backend. Every function here is [main-thread]
+
+typedef struct _sequencer SEQUENCER;
+
+// a track node's MIDI output
+#define SEQ_TRACK_PORT_NAME "midi_out"
+
+// the Quant param's values
+typedef enum {
+    SEQ_QUANT_BAR = 0,
+    SEQ_QUANT_BEAT,
+    SEQ_QUANT_OFF,
+} SeqQuant;
+
+// a track's node goes on graph, owned by (track_tag, the track's uid). NULL
+// on failure
+SEQUENCER *seq_init(GRAPH *graph, uint64_t track_tag);
+// every track goes, with its clips and node
+void seq_clean(SEQUENCER *seq);
+
+// was a track or a clip added or removed since the last call. Check-and-clear
+bool seq_changed(SEQUENCER *seq);
+
+// a new track at the end, "Track N" for the lowest N no track has, with its
+// node and a MIDI out. Its params: Channel, Mute, Quant. Returns its uid, 0
+// on failure
+uint32_t seq_track_add(SEQUENCER *seq);
+// the track, its clips and its node with the node's edges. -1 on error
+int seq_track_remove(SEQUENCER *seq, int track_id);
+// the tracks in the order they were added: how many, and the track_id of the
+// idx-th (-1 past the end)
+unsigned int seq_track_count(SEQUENCER *seq);
+int seq_track_at(SEQUENCER *seq, unsigned int idx);
+// every track_id is below it, an empty slot's included
+unsigned int seq_track_slots(SEQUENCER *seq);
+// -1 when no track has it
+int seq_track_find_uid(SEQUENCER *seq, uint32_t uid);
+// 0 / NULL for an empty slot or on error. The name is the track's, valid
+// while it lives
+uint32_t seq_track_uid(SEQUENCER *seq, int track_id);
+const char *seq_track_name(SEQUENCER *seq, int track_id);
+PRM_CONTAIN *seq_track_params(SEQUENCER *seq, int track_id);
+// opaque handle, valid while the track lives. NULL for an empty slot
+void *seq_track_handle(SEQUENCER *seq, int track_id);
+// false (out-params untouched) for a NULL handle
+bool seq_track_resolve(void *handle, SEQUENCER **out_seq, int *out_track_id);
+
+// a new clip at the end of the track's, "Clip N" for the lowest N none of
+// the track's clips has. Its param: Length, in quarter notes. Returns its
+// uid, 0 on failure
+uint32_t seq_clip_add(SEQUENCER *seq, int track_id);
+// -1 on error
+int seq_clip_remove(SEQUENCER *seq, int clip_id);
+// the track's clips in order, as seq_track_count / seq_track_at
+unsigned int seq_clip_count(SEQUENCER *seq, int track_id);
+int seq_clip_at(SEQUENCER *seq, int track_id, unsigned int idx);
+// the rest as for tracks
+unsigned int seq_clip_slots(SEQUENCER *seq);
+int seq_clip_find_uid(SEQUENCER *seq, uint32_t uid);
+uint32_t seq_clip_uid(SEQUENCER *seq, int clip_id);
+// the uid of the clip's track
+uint32_t seq_clip_track_uid(SEQUENCER *seq, int clip_id);
+const char *seq_clip_name(SEQUENCER *seq, int clip_id);
+PRM_CONTAIN *seq_clip_params(SEQUENCER *seq, int clip_id);
+void *seq_clip_handle(SEQUENCER *seq, int clip_id);
+bool seq_clip_resolve(void *handle, SEQUENCER **out_seq, int *out_clip_id);

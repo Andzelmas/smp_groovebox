@@ -158,6 +158,16 @@ static size_t helper_action_candidates_filter_matching(ACTION_CANDIDATE *candida
     return insert_idx;
 }
 
+// no candidate has a letter left: their labels are typed out in full
+static bool helper_action_candidates_spelled_out(const ACTION_CANDIDATE *candidates,
+                                                 size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        if (candidates[i].letter != '\0')
+            return false;
+    }
+    return true;
+}
+
 // drop any candidate whose context vanished since it was gathered (a
 // structural change landed between drill rounds - unlikely in this
 // single-user cli, but cheap to guard against). Returns the surviving count.
@@ -850,6 +860,15 @@ int main() {
         } else {
             size_t matches = helper_action_candidates_filter_matching(
                 candidates, &candidate_count, (char)input);
+            if (matches > 1) {
+                helper_action_candidates_assign_letters(candidates,
+                                                        candidate_count, false);
+                // one label on several contexts: the nearest one's, the
+                // candidates go from hovered up to root
+                if (helper_action_candidates_spelled_out(candidates,
+                                                         candidate_count))
+                    matches = 1;
+            }
             if (matches == 1) {
                 ContextId scope_from =
                     ui_layer_context_valid(ui_layer,
@@ -863,8 +882,6 @@ int main() {
                 ui_nav_mode = listing ? UI_MODE_LIST : UI_MODE_STANDARD;
             } else if (matches > 1) {
                 ui_nav_mode = UI_MODE_ACTION;
-                helper_action_candidates_assign_letters(candidates,
-                                                        candidate_count, false);
             } else if (ui_nav_mode == UI_MODE_STANDARD) {
                 // not an action letter this round - ordinary navigation.
                 // nothing matched, so candidates/candidate_count are
