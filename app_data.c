@@ -1726,7 +1726,7 @@ static DataActionResult cx_clip_seq_edit(void *user_data, DataSeqEdit *edits,
             .op = (SeqEditOp)edits[i].op,
             .event = seq_event_from_data(&edits[i].event),
         };
-    SeqEventsResult res = seq_events_edit(seq, clip, copy, count);
+    SeqEventsResult res = seq_events_edit(seq, clip, copy, count, true);
     // the module writes back only an applied INSERT's id
     for (size_t i = 0; i < count; i++)
         edits[i].event.id = copy[i].event.id;
@@ -1850,7 +1850,7 @@ static DataActionResult cx_track_action_do(void *user_data,
                                                  : DATA_ACTION_ERR_DATA;
     if (req->type != DATA_ACTION_COMMAND || req->id != TRACK_ACTION_ADD_CLIP)
         return DATA_ACTION_ERR_INVALID;
-    uint32_t uid = seq_clip_add(seq, track);
+    uint32_t uid = seq_clip_add(seq, track, 0);
     if (uid == 0)
         return DATA_ACTION_ERR_DATA;
     if (out_new)
@@ -1916,7 +1916,7 @@ static DataActionResult sequencer_action_do(void *user_data,
     if (!seq || !req || req->type != DATA_ACTION_COMMAND ||
         req->id != SEQ_ACTION_ADD_TRACK)
         return DATA_ACTION_ERR_INVALID;
-    uint32_t uid = seq_track_add(seq);
+    uint32_t uid = seq_track_add(seq, 0);
     if (uid == 0)
         return DATA_ACTION_ERR_DATA;
     if (out_new)
@@ -2843,12 +2843,14 @@ DataObject app_init(void) {
         .smp = app_data->smp_data,
         .lv2 = app_data->plug_data,
         .clap = app_data->clap_plug_data,
+        .seq = app_data->seq,
         .root = {DATA_NS_SINGLETON, SID_ROOT},
         .sampler = {DATA_NS_SINGLETON, SID_SAMPLER},
         .midi_clock = {DATA_NS_SINGLETON, SID_TRK},
         .synth_osc_tag = DATA_NS_SYNTH_OSC,
         .lv2_tag = DATA_NS_LV2_PLUG,
         .clap_tag = DATA_NS_CLAP_PLUG,
+        .seq_track_tag = DATA_NS_SEQ_TRACK,
     };
     app_data->song = song_init(&song_modules, song_dir, song_template);
     if (!app_data->song) {

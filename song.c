@@ -33,10 +33,14 @@
 #define SONG_OWNER_SAMPLER "sampler"
 #define SONG_OWNER_MIDI_CLOCK "midi_clock"
 #define SONG_OWNER_SYNTH_OSC "synth_osc_"
+// a track's is its place in "tracks", from 1
+#define SONG_OWNER_TRACK "track_"
 #define SONG_PLUGIN_LV2 "lv2"
 #define SONG_PLUGIN_CLAP "clap"
 // dated names a save without a path tries
 #define SONG_DATED_TRIES 100
+// a note in a clip's "notes": start, length, pitch, velocity
+#define SONG_NOTE_FIELDS 4
 
 struct _song {
     SONG_MODULES m;
@@ -55,14 +59,18 @@ typedef struct {
     bool dup;
 } SONG_LOADED;
 
+// what a load made of the file's plugins and tracks, for its edges
 typedef struct {
-    SONG_LOADED *items;
-    size_t count;
+    SONG_LOADED *plugins;
+    size_t plugin_count;
+    // by place in the file, 0 for a track that did not load
+    uint32_t *tracks;
+    size_t track_count;
 } SONG_IDS;
 
 static const char *const song_keys[] = {
-    "format", "kind",    "states", "transport", "synth",
-    "samples", "plugins", "edges",  "links"};
+    "format",  "kind",    "states", "transport", "synth",
+    "samples", "plugins", "tracks", "edges",     "links"};
 
 static bool song_fits(int len, size_t cap) {
     return len >= 0 && (size_t)len < cap;
@@ -302,8 +310,25 @@ static bool song_state_path(const char *states_dir, int64_t id,
                      MAX_PATH_STRING);
 }
 
-static void song_osc_word(char *out, size_t cap, uint64_t uid) {
-    snprintf(out, cap, "%s%" PRIu64, SONG_OWNER_SYNTH_OSC, uid);
+// an oscillator's or a track's owner word
+static void song_owner_word(char *out, size_t cap, const char *prefix,
+                            uint64_t n) {
+    snprintf(out, cap, "%s%" PRIu64, prefix, n);
+}
+
+// n of a word that is prefix then digits, up to max. false for another word
+static bool song_word_num(const char *word, const char *prefix, uint64_t max,
+                          uint64_t *out) {
+    size_t len = strlen(prefix);
+    if (!word || strncmp(word, prefix, len) != 0 || word[len] < '0' ||
+        word[len] > '9')
+        return false;
+    char *end = NULL;
+    unsigned long long n = strtoull(word + len, &end, 10);
+    if (*end != '\0' || n > max)
+        return false;
+    *out = n;
+    return true;
 }
 
 // a param a song keeps: one with a key the user can set, not the playhead
@@ -384,6 +409,16 @@ static int64_t song_plugin_id(const SONG *song, uint64_t tag, uint64_t uid) {
     return 0;
 }
 
+// a track's place in the sequencer's order, from 1. 0 for none
+static unsigned int song_track_place(const SONG *song, uint64_t uid) {
+    SEQUENCER *seq = song->m.seq;
+    unsigned int count = seq_track_count(seq);
+    for (unsigned int i = 0; i < count; i++)
+        if (seq_track_uid(seq, seq_track_at(seq, i)) == uid)
+            return i + 1;
+    return 0;
+}
+
 static bool song_owner_is(const SONG_OWNER *owner, uint64_t tag,
                           uint64_t uid) {
     return owner->tag == tag && owner->uid == uid;
@@ -401,7 +436,15 @@ static JSON_VAL *song_owner_value(const SONG *song, JSON_DOC *doc,
         return json_new_string(doc, SONG_OWNER_MIDI_CLOCK);
     if (tag == m->synth_osc_tag) {
         char word[64];
-        song_osc_word(word, sizeof(word), uid);
+        song_owner_word(word, sizeof(word), SONG_OWNER_SYNTH_OSC, uid);
+        return json_new_string(doc, word);
+    }
+    if (tag == m->seq_track_tag) {
+        unsigned int place = song_track_place(song, uid);
+        if (place == 0)
+            return NULL;
+        char word[64];
+        song_owner_word(word, sizeof(word), SONG_OWNER_TRACK, place);
         return json_new_string(doc, word);
     }
     int64_t id = song_plugin_id(song, tag, uid);
@@ -502,6 +545,54 @@ static JSON_VAL *song_samples_write(const SONG *song, JSON_DOC *doc) {
     return samples;
 }
 
+// a clip's notes in order, each [start, length, pitch, velocity]
+static JSON_VAL *song_notes_write(JSON_DOC *doc, SEQUENCER *seq, int clip) {
+    JSON_VAL *notes = json_new_array(doc);
+    SEQ_EVENTS_ITER it;
+    // no start is UINT32_MAX
+    seq_events_iter_init(seq, clip, 0, UINT32_MAX,
+                         SEQ_KIND_BIT(SEQ_EVENT_NOTE), &it);
+    for (const SEQ_EVENT *ev; (ev = seq_events_iter_next(&it));) {
+        JSON_VAL *note = json_new_array(doc);
+        json_arr_push(note, json_new_int(doc, ev->start));
+        json_arr_push(note, json_new_int(doc, ev->length));
+        json_arr_push(note, json_new_int(doc, ev->number));
+        json_arr_push(note, json_new_int(doc, ev->value));
+        json_arr_push(notes, note);
+    }
+    return notes;
+}
+
+// the tracks in their order, each with its clips
+static JSON_VAL *song_tracks_write(const SONG *song, JSON_DOC *doc) {
+    SEQUENCER *seq = song->m.seq;
+    JSON_VAL *tracks = json_new_array(doc);
+    unsigned int track_count = seq_track_count(seq);
+    for (unsigned int t = 0; t < track_count; t++) {
+        int track = seq_track_at(seq, t);
+        JSON_VAL *entry = json_new_object(doc);
+        json_obj_set(entry, "num",
+                     json_new_int(doc, seq_track_num(seq, track)));
+        json_obj_set(entry, "params",
+                     song_params_write(doc, seq_track_params(seq, track)));
+        JSON_VAL *clips = json_new_array(doc);
+        unsigned int clip_count = seq_clip_count(seq, track);
+        for (unsigned int c = 0; c < clip_count; c++) {
+            int clip = seq_clip_at(seq, track, c);
+            JSON_VAL *clip_entry = json_new_object(doc);
+            json_obj_set(clip_entry, "num",
+                         json_new_int(doc, seq_clip_num(seq, clip)));
+            json_obj_set(clip_entry, "params",
+                         song_params_write(doc, seq_clip_params(seq, clip)));
+            json_obj_set(clip_entry, "notes", song_notes_write(doc, seq, clip));
+            json_arr_push(clips, clip_entry);
+        }
+        json_obj_set(entry, "clips", clips);
+        json_arr_push(tracks, entry);
+    }
+    return tracks;
+}
+
 // the plugins, numbered as song_plugin_id does, their states into
 // states_dir. NULL (logged) when a state could not be saved
 static JSON_VAL *song_plugins_write(const SONG *song, JSON_DOC *doc,
@@ -578,7 +669,8 @@ static JSON_DOC *song_doc_build(const SONG *song, const char *states_dir,
     for (unsigned int i = 0; i < osc_count; i++) {
         void *osc = synth_osc_return(m->synth, i);
         char word[64];
-        song_osc_word(word, sizeof(word), synth_osc_uid(osc));
+        song_owner_word(word, sizeof(word), SONG_OWNER_SYNTH_OSC,
+                        synth_osc_uid(osc));
         json_obj_set(synth, word,
                      song_params_write(doc, synth_osc_param_container(osc)));
     }
@@ -589,6 +681,7 @@ static JSON_DOC *song_doc_build(const SONG *song, const char *states_dir,
         return NULL;
     }
     json_obj_set(root, "plugins", plugins);
+    json_obj_set(root, "tracks", song_tracks_write(song, doc));
     json_obj_set(root, "edges", song_edges_write(song, doc));
     json_obj_set(root, "links", song_links_write(song, doc));
     return doc;
@@ -655,8 +748,8 @@ SONG_RESULT song_save(SONG *song, const char *path) {
     return SONG_OK;
 }
 
-// removes every plugin and sample, drops every edge and every exposed port's
-// link
+// removes every plugin, sample and track, drops every edge and every exposed
+// port's link
 static void song_clear(const SONG *song) {
     const SONG_MODULES *m = &song->m;
     // the links dropped, and those a load finds, are the ones there now
@@ -683,6 +776,9 @@ static void song_clear(const SONG *song) {
         if (smp_stop_and_remove_sample(smp) != 0)
             i++;
     }
+    for (unsigned int i = 0; i < seq_track_count(m->seq);)
+        if (seq_track_remove(m->seq, seq_track_at(m->seq, i)) != 0)
+            i++;
     // the edges between the nodes every run has
     size_t count = graph_port_count(m->graph, GRAPH_PORT_LIST_ALL);
     for (size_t i = 0; i < count; i++) {
@@ -761,7 +857,8 @@ static void song_synth_load(const SONG *song, const JSON_VAL *root,
     for (unsigned int i = 0; i < osc_count; i++) {
         void *osc = synth_osc_return(m->synth, i);
         char word[64];
-        song_osc_word(word, sizeof(word), synth_osc_uid(osc));
+        song_owner_word(word, sizeof(word), SONG_OWNER_SYNTH_OSC,
+                        synth_osc_uid(osc));
         song_params_read(synth_osc_param_container(osc),
                          song_member(synth, word, JSON_OBJECT, file), file,
                          word);
@@ -771,8 +868,8 @@ static void song_synth_load(const SONG *song, const JSON_VAL *root,
         bool known = false;
         for (unsigned int o = 0; o < osc_count && !known; o++) {
             char osc_word[64];
-            song_osc_word(osc_word, sizeof(osc_word),
-                          synth_osc_uid(synth_osc_return(m->synth, o)));
+            song_owner_word(osc_word, sizeof(osc_word), SONG_OWNER_SYNTH_OSC,
+                            synth_osc_uid(synth_osc_return(m->synth, o)));
             known = strcmp(word, osc_word) == 0;
         }
         if (!known)
@@ -817,13 +914,13 @@ static void song_samples_load(const SONG *song, const JSON_VAL *root,
 }
 
 static void song_ids_add(SONG_IDS *ids, int64_t id, SONG_OWNER owner) {
-    for (size_t i = 0; i < ids->count; i++) {
-        if (ids->items[i].id == id) {
-            ids->items[i].dup = true;
+    for (size_t i = 0; i < ids->plugin_count; i++) {
+        if (ids->plugins[i].id == id) {
+            ids->plugins[i].dup = true;
             return;
         }
     }
-    ids->items[ids->count++] = (SONG_LOADED){.id = id, .owner = owner};
+    ids->plugins[ids->plugin_count++] = (SONG_LOADED){.id = id, .owner = owner};
 }
 
 static void *song_lv2_find(PLUG_INFO *plug_data, uint32_t uid) {
@@ -913,6 +1010,145 @@ static void song_plugin_load(const SONG *song, const JSON_VAL *entry,
         song_state_failed(file, entry, clap_plug_plugin_name(plug));
 }
 
+// an entry's "num", 0 when it has none or (logged) one that is not a whole
+// number from 1
+static uint32_t song_num_read(const JSON_VAL *entry, const char *file) {
+    const JSON_VAL *v = json_get(entry, "num");
+    int64_t num = 0;
+    if (v && !json_as_int(v, 1, UINT32_MAX, &num))
+        log_append_logfile("song: %s:%u: \"num\" is not a whole number from "
+                           "1, the lowest free one taken\n",
+                           file, json_line(v));
+    return (uint32_t)num;
+}
+
+// a clip's notes, a malformed one skipped (logged). They keep their ticks,
+// past the clip's end too
+static void song_notes_load(SEQUENCER *seq, int clip, const JSON_VAL *notes,
+                            const char *file, const char *where) {
+    size_t count = json_count(notes);
+    if (count == 0)
+        return;
+    SEQ_EDIT *edits = malloc(count * sizeof(SEQ_EDIT));
+    if (!edits) {
+        log_append_logfile("song: %s: out of memory, %s has no notes\n", file,
+                           where);
+        return;
+    }
+    // what the fields can hold, the sequencer clamps to a note's ranges
+    static const int64_t lo[SONG_NOTE_FIELDS] = {0, 0, 0, INT32_MIN};
+    static const int64_t hi[SONG_NOTE_FIELDS] = {UINT32_MAX, UINT32_MAX,
+                                                 UINT16_MAX, INT32_MAX};
+    size_t n = 0;
+    for (size_t i = 0; i < count; i++) {
+        const JSON_VAL *note = json_at(notes, i);
+        int64_t v[SONG_NOTE_FIELDS];
+        bool ok = json_type(note) == JSON_ARRAY &&
+                  json_count(note) == SONG_NOTE_FIELDS;
+        for (size_t f = 0; ok && f < SONG_NOTE_FIELDS; f++)
+            ok = json_as_int(json_at(note, f), lo[f], hi[f], &v[f]);
+        if (!ok) {
+            log_append_logfile("song: %s:%u: %s has a note that is not [start, "
+                               "length, pitch, velocity], skipped\n",
+                               file, json_line(note), where);
+            continue;
+        }
+        edits[n++] = (SEQ_EDIT){
+            .op = SEQ_EDIT_INSERT,
+            .event = {.start = (uint32_t)v[0],
+                      .length = (uint32_t)v[1],
+                      .kind = SEQ_EVENT_NOTE,
+                      .number = (uint16_t)v[2],
+                      .value = (int32_t)v[3]},
+        };
+    }
+    if (seq_events_edit(seq, clip, edits, n, false) != SEQ_EVENTS_OK)
+        log_append_logfile("song: %s: the notes of %s could not be loaded\n",
+                           file, where);
+    free(edits);
+}
+
+static void song_clip_load(SEQUENCER *seq, int track, const JSON_VAL *entry,
+                           const char *file) {
+    const char *track_name = seq_track_name(seq, track);
+    if (json_type(entry) != JSON_OBJECT) {
+        log_append_logfile("song: %s:%u: a clip of %s that is not an object, "
+                           "skipped\n",
+                           file, json_line(entry), track_name);
+        return;
+    }
+    uint32_t num = song_num_read(entry, file);
+    int clip = seq_clip_find_uid(seq, seq_clip_add(seq, track, num));
+    if (clip < 0) {
+        log_append_logfile("song: %s:%u: a clip of %s could not be added, "
+                           "skipped\n",
+                           file, json_line(entry), track_name);
+        return;
+    }
+    char where[128];
+    snprintf(where, sizeof(where), "%s %s", track_name,
+             seq_clip_name(seq, clip));
+    if (num != 0 && seq_clip_num(seq, clip) != num)
+        log_append_logfile("song: %s:%u: clip number %u is taken, it is %s\n",
+                           file, json_line(entry), num, where);
+    song_params_read(seq_clip_params(seq, clip),
+                     song_member(entry, "params", JSON_OBJECT, file), file,
+                     where);
+    song_notes_load(seq, clip, song_member(entry, "notes", JSON_ARRAY, file),
+                    file, where);
+}
+
+// one track of the file with its clips. Its uid, 0 (logged) when it did not
+// load
+static uint32_t song_track_load(const SONG *song, const JSON_VAL *entry,
+                                const char *file) {
+    SEQUENCER *seq = song->m.seq;
+    if (json_type(entry) != JSON_OBJECT) {
+        log_append_logfile("song: %s:%u: a track that is not an object, "
+                           "skipped with its edges\n",
+                           file, json_line(entry));
+        return 0;
+    }
+    uint32_t num = song_num_read(entry, file);
+    uint32_t uid = seq_track_add(seq, num);
+    int track = seq_track_find_uid(seq, uid);
+    if (track < 0) {
+        log_append_logfile("song: %s:%u: a track could not be added, skipped "
+                           "with its edges\n",
+                           file, json_line(entry));
+        return 0;
+    }
+    const char *name = seq_track_name(seq, track);
+    if (num != 0 && seq_track_num(seq, track) != num)
+        log_append_logfile("song: %s:%u: track number %u is taken, it is %s\n",
+                           file, json_line(entry), num, name);
+    song_params_read(seq_track_params(seq, track),
+                     song_member(entry, "params", JSON_OBJECT, file), file,
+                     name);
+    const JSON_VAL *clips = song_member(entry, "clips", JSON_ARRAY, file);
+    for (size_t i = 0; i < json_count(clips); i++)
+        song_clip_load(seq, track, json_at(clips, i), file);
+    return uid;
+}
+
+// the file's tracks, their uids into ids by place
+static void song_tracks_load(const SONG *song, const JSON_VAL *root,
+                             const char *file, SONG_IDS *ids) {
+    const JSON_VAL *tracks = song_member(root, "tracks", JSON_ARRAY, file);
+    size_t count = json_count(tracks);
+    if (count == 0)
+        return;
+    ids->tracks = calloc(count, sizeof(uint32_t));
+    if (!ids->tracks) {
+        log_append_logfile("song: %s: out of memory, no tracks loaded\n",
+                           file);
+        return;
+    }
+    ids->track_count = count;
+    for (size_t i = 0; i < count; i++)
+        ids->tracks[i] = song_track_load(song, json_at(tracks, i), file);
+}
+
 // an edge end's owner as the file names it. false (logged) when it is no
 // owner of this song
 static bool song_owner_read(const SONG *song, const SONG_IDS *ids,
@@ -921,16 +1157,16 @@ static bool song_owner_read(const SONG *song, const SONG_IDS *ids,
     const SONG_MODULES *m = &song->m;
     int64_t id;
     if (json_as_int(v, 1, INT64_MAX, &id)) {
-        for (size_t i = 0; i < ids->count; i++) {
-            if (ids->items[i].id != id)
+        for (size_t i = 0; i < ids->plugin_count; i++) {
+            if (ids->plugins[i].id != id)
                 continue;
-            if (ids->items[i].dup) {
+            if (ids->plugins[i].dup) {
                 log_append_logfile("song: %s:%u: two plugins have id %" PRId64
                                    ", the edge skipped\n",
                                    file, json_line(v), id);
                 return false;
             }
-            *out = ids->items[i].owner;
+            *out = ids->plugins[i].owner;
             return true;
         }
         log_append_logfile("song: %s:%u: no plugin with id %" PRId64
@@ -939,7 +1175,7 @@ static bool song_owner_read(const SONG *song, const SONG_IDS *ids,
         return false;
     }
     const char *word = json_as_string(v);
-    size_t osc_prefix = strlen(SONG_OWNER_SYNTH_OSC);
+    uint64_t n;
     if (word && strcmp(word, SONG_OWNER_ROOT) == 0) {
         *out = m->root;
         return true;
@@ -952,14 +1188,18 @@ static bool song_owner_read(const SONG *song, const SONG_IDS *ids,
         *out = m->midi_clock;
         return true;
     }
-    if (word && strncmp(word, SONG_OWNER_SYNTH_OSC, osc_prefix) == 0 &&
-        word[osc_prefix] >= '0' && word[osc_prefix] <= '9') {
-        char *end = NULL;
-        unsigned long long slot = strtoull(word + osc_prefix, &end, 10);
-        if (*end == '\0' && slot <= UINT32_MAX) {
-            *out = (SONG_OWNER){m->synth_osc_tag, slot};
+    if (song_word_num(word, SONG_OWNER_SYNTH_OSC, UINT32_MAX, &n)) {
+        *out = (SONG_OWNER){m->synth_osc_tag, n};
+        return true;
+    }
+    if (song_word_num(word, SONG_OWNER_TRACK, UINT32_MAX, &n)) {
+        if (n >= 1 && n <= ids->track_count && ids->tracks[n - 1] != 0) {
+            *out = (SONG_OWNER){m->seq_track_tag, ids->tracks[n - 1]};
             return true;
         }
+        log_append_logfile("song: %s:%u: no %s loaded, the edge skipped\n",
+                           file, json_line(v), word);
+        return false;
     }
     log_append_logfile("song: %s:%u: an edge end without a known \"owner\", "
                        "skipped\n",
@@ -1097,8 +1337,8 @@ static void song_apply(const SONG *song, const char *dir, const char *file,
     size_t plugin_count = json_count(plugins);
     SONG_IDS ids = {0};
     if (plugin_count > 0) {
-        ids.items = malloc(plugin_count * sizeof(SONG_LOADED));
-        if (!ids.items) {
+        ids.plugins = malloc(plugin_count * sizeof(SONG_LOADED));
+        if (!ids.plugins) {
             log_append_logfile("song: %s: out of memory, no plugins loaded\n",
                                file);
             plugin_count = 0;
@@ -1106,11 +1346,13 @@ static void song_apply(const SONG *song, const char *dir, const char *file,
     }
     for (size_t i = 0; i < plugin_count; i++)
         song_plugin_load(song, json_at(plugins, i), file, states_dir, &ids);
+    song_tracks_load(song, root, file, &ids);
 
     const JSON_VAL *edges = song_member(root, "edges", JSON_ARRAY, file);
     for (size_t i = 0; i < json_count(edges); i++)
         song_edge_load(song, &ids, json_at(edges, i), file);
-    free(ids.items);
+    free(ids.plugins);
+    free(ids.tracks);
     const JSON_VAL *links = song_member(root, "links", JSON_ARRAY, file);
     for (size_t i = 0; i < json_count(links); i++)
         song_link_load(song, json_at(links, i), file);

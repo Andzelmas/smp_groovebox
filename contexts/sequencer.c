@@ -165,26 +165,28 @@ static int store_find_uid(const SEQ_STORE *store, uint32_t uid) {
     return -1;
 }
 
-static uint32_t store_num_free(const SEQ_STORE *store, uint32_t parent_uid) {
-    for (uint32_t num = 1;; num++) {
-        bool used = false;
-        for (unsigned int i = 0; i < store->count && !used; i++) {
-            const SEQ_ITEM *item = store_ordered(store, i);
-            used = item->parent_uid == parent_uid && item->num == num;
-        }
-        if (!used)
-            return num;
+static bool store_num_used(const SEQ_STORE *store, uint32_t parent_uid,
+                           uint32_t num) {
+    for (unsigned int i = 0; i < store->count; i++) {
+        const SEQ_ITEM *item = store_ordered(store, i);
+        if (item->parent_uid == parent_uid && item->num == num)
+            return true;
     }
+    return false;
 }
 
-// not in the store yet
+// not in the store yet. num 0 or a used one: the lowest free
 static void item_init(SEQ_ITEM *item, SEQUENCER *seq, const SEQ_STORE *store,
-                      uint32_t parent_uid, uint32_t uid, const char *word) {
+                      uint32_t parent_uid, uint32_t uid, uint32_t num,
+                      const char *word) {
     item->self_seq = seq;
     item->self_id = -1;
     item->uid = uid;
     item->parent_uid = parent_uid;
-    item->num = store_num_free(store, parent_uid);
+    if (num == 0 || store_num_used(store, parent_uid, num))
+        for (num = 1; store_num_used(store, parent_uid, num); num++)
+            ;
+    item->num = num;
     snprintf(item->name, sizeof(item->name), "%s_%u", word, item->num);
 }
 
@@ -349,13 +351,14 @@ bool seq_changed(SEQUENCER *seq) {
     return true;
 }
 
-uint32_t seq_track_add(SEQUENCER *seq) {
+uint32_t seq_track_add(SEQUENCER *seq, uint32_t num) {
     if (!seq)
         return 0;
     SEQ_TRACK *track = (SEQ_TRACK *)calloc(1, sizeof(SEQ_TRACK));
     if (!track)
         return 0;
-    item_init(&track->item, seq, &seq->tracks, 0, ++next_track_uid, "Track");
+    item_init(&track->item, seq, &seq->tracks, 0, ++next_track_uid, num,
+              "Track");
     if (track_params_init(track) == 0)
         track->node = graph_node_add(seq->graph, seq->track_tag,
                                      track->item.uid, GRAPH_NODE_PLAIN, NULL,
@@ -411,6 +414,11 @@ uint32_t seq_track_uid(SEQUENCER *seq, int track_id) {
     return track ? track->item.uid : 0;
 }
 
+uint32_t seq_track_num(SEQUENCER *seq, int track_id) {
+    SEQ_TRACK *track = track_get(seq, track_id);
+    return track ? track->item.num : 0;
+}
+
 const char *seq_track_name(SEQUENCER *seq, int track_id) {
     SEQ_TRACK *track = track_get(seq, track_id);
     return track ? track->item.name : NULL;
@@ -429,7 +437,7 @@ bool seq_track_resolve(void *handle, SEQUENCER **out_seq, int *out_track_id) {
     return item_resolve(handle, out_seq, out_track_id);
 }
 
-uint32_t seq_clip_add(SEQUENCER *seq, int track_id) {
+uint32_t seq_clip_add(SEQUENCER *seq, int track_id, uint32_t num) {
     SEQ_TRACK *track = track_get(seq, track_id);
     if (!track)
         return 0;
@@ -437,7 +445,7 @@ uint32_t seq_clip_add(SEQUENCER *seq, int track_id) {
     if (!clip)
         return 0;
     item_init(&clip->item, seq, &seq->clips, track->item.uid, ++next_clip_uid,
-              "Clip");
+              num, "Clip");
     if (clip_params_init(clip) == 0)
         clip->item.self_id = store_push(&seq->clips, &clip->item);
     if (clip->item.self_id < 0) {
@@ -499,6 +507,11 @@ uint32_t seq_clip_uid(SEQUENCER *seq, int clip_id) {
 uint32_t seq_clip_track_uid(SEQUENCER *seq, int clip_id) {
     SEQ_CLIP *clip = clip_get(seq, clip_id);
     return clip ? clip->item.parent_uid : 0;
+}
+
+uint32_t seq_clip_num(SEQUENCER *seq, int clip_id) {
+    SEQ_CLIP *clip = clip_get(seq, clip_id);
+    return clip ? clip->item.num : 0;
 }
 
 const char *seq_clip_name(SEQUENCER *seq, int clip_id) {
@@ -677,7 +690,7 @@ static void notes_trim(SEQ_EVENT *work, size_t n) {
 }
 
 SeqEventsResult seq_events_edit(SEQUENCER *seq, int clip_id, SEQ_EDIT *edits,
-                                size_t count) {
+                                size_t count, bool clamp_to_clip) {
     SEQ_CLIP *clip = clip_get(seq, clip_id);
     if (!clip || (count > 0 && !edits))
         return SEQ_EVENTS_ERR_INVALID;
@@ -710,7 +723,8 @@ SeqEventsResult seq_events_edit(SEQUENCER *seq, int clip_id, SEQ_EDIT *edits,
         qsort(index, n, sizeof(SEQ_ID_AT), id_at_cmp);
     }
 
-    uint32_t ticks = clip_ticks(clip);
+    // unclamped, start + length still fits
+    uint32_t ticks = clamp_to_clip ? clip_ticks(clip) : UINT32_MAX;
     uint32_t next_id = next_event_id;
     size_t used = n;
     for (size_t i = 0; i < count; i++) {

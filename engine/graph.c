@@ -755,12 +755,16 @@ uint64_t graph_port_find(const GRAPH *graph, uint64_t owner_tag,
                          uint64_t owner_uid, const char *name) {
     if (!graph || !name)
         return 0;
-    char *ident = port_ident(owner_tag, owner_uid, name);
-    if (!ident)
-        return 0;
-    uint64_t key = intern_find(&graph->idents, ident);
-    free(ident);
-    return key && port_by_key(graph, key) ? key : 0;
+    // a scan, not an ident lookup: nothing to allocate, so 0 only for none
+    for (size_t n = 0; n < graph->node_count; n++) {
+        const GRAPH_NODE *node = graph->nodes[n];
+        if (node->owner_tag != owner_tag || node->owner_uid != owner_uid)
+            continue;
+        for (size_t p = 0; p < node->port_count; p++)
+            if (strcmp(node->ports[p]->name, name) == 0)
+                return node->ports[p]->key;
+    }
+    return 0;
 }
 
 size_t graph_port_connection_count(const GRAPH *graph, uint64_t key) {

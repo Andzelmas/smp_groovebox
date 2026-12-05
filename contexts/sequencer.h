@@ -95,10 +95,10 @@ void seq_clean(SEQUENCER *seq);
 // was a track or a clip added or removed since the last call. Check-and-clear
 bool seq_changed(SEQUENCER *seq);
 
-// a new track at the end, "Track_N" for the lowest N no track has, with its
-// node and a MIDI out. Its params: Channel, Mute, Quant. Returns its uid, 0
-// on failure
-uint32_t seq_track_add(SEQUENCER *seq);
+// a new track at the end, "Track_N" for N = num, or the lowest N no track has
+// when num is 0 or taken, with its node and a MIDI out. Its params: Channel,
+// Mute, Quant. Returns its uid, 0 on failure
+uint32_t seq_track_add(SEQUENCER *seq, uint32_t num);
 // the track, its clips and its node with the node's edges. -1 on error
 int seq_track_remove(SEQUENCER *seq, int track_id);
 // the tracks in the order they were added: how many, and the track_id of the
@@ -112,6 +112,8 @@ int seq_track_find_uid(SEQUENCER *seq, uint32_t uid);
 // 0 / NULL for an empty slot or on error. The name is the track's, valid
 // while it lives
 uint32_t seq_track_uid(SEQUENCER *seq, int track_id);
+// the N of its name
+uint32_t seq_track_num(SEQUENCER *seq, int track_id);
 const char *seq_track_name(SEQUENCER *seq, int track_id);
 PRM_CONTAIN *seq_track_params(SEQUENCER *seq, int track_id);
 // opaque handle, valid while the track lives. NULL for an empty slot
@@ -119,10 +121,10 @@ void *seq_track_handle(SEQUENCER *seq, int track_id);
 // false (out-params untouched) for a NULL handle
 bool seq_track_resolve(void *handle, SEQUENCER **out_seq, int *out_track_id);
 
-// a new empty clip at the end of the track's, "Clip_N" for the lowest N none
-// of the track's clips has. Its params: Length in bars of its meter,
+// a new empty clip at the end of the track's, "Clip_N" as for a track's name
+// among the track's clips. Its params: Length in bars of its meter,
 // Meter_Num, Meter_Den. Returns its uid, 0 on failure
-uint32_t seq_clip_add(SEQUENCER *seq, int track_id);
+uint32_t seq_clip_add(SEQUENCER *seq, int track_id, uint32_t num);
 // -1 on error
 int seq_clip_remove(SEQUENCER *seq, int clip_id);
 // the track's clips in order, as seq_track_count / seq_track_at
@@ -134,6 +136,7 @@ int seq_clip_find_uid(SEQUENCER *seq, uint32_t uid);
 uint32_t seq_clip_uid(SEQUENCER *seq, int clip_id);
 // the uid of the clip's track
 uint32_t seq_clip_track_uid(SEQUENCER *seq, int clip_id);
+uint32_t seq_clip_num(SEQUENCER *seq, int clip_id);
 const char *seq_clip_name(SEQUENCER *seq, int clip_id);
 PRM_CONTAIN *seq_clip_params(SEQUENCER *seq, int clip_id);
 void *seq_clip_handle(SEQUENCER *seq, int clip_id);
@@ -162,11 +165,12 @@ size_t seq_events_query(SEQUENCER *seq, int clip_id, uint32_t from,
                         size_t cap);
 // applies the edits in order, all or none. REMOVE and SET name events the
 // clip had before the call. Only NOTE is accepted. Pitch and velocity are
-// clamped to their ranges; an INSERT's start and length to the clip's ticks,
-// a SET's only where it changes them. SEQ_EVENTS_OK sets each INSERT's
+// clamped to their ranges. clamp_to_clip: an INSERT's start and length to the
+// clip's ticks, a SET's only where it changes them; without it they stay past
+// the end, start + length within 32 bits. SEQ_EVENTS_OK sets each INSERT's
 // event.id; on an error nothing changed
 SeqEventsResult seq_events_edit(SEQUENCER *seq, int clip_id, SEQ_EDIT *edits,
-                                size_t count);
+                                size_t count, bool clamp_to_clip);
 // moves when an edit changed the clip's events. 0 on error, as for a new clip
 uint32_t seq_events_generation(SEQUENCER *seq, int clip_id);
 // did the generation move since the last call. Check-and-clear
