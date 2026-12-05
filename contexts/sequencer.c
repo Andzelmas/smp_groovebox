@@ -72,6 +72,8 @@ typedef struct _seq_clip {
     // overlapping one can start
     uint32_t event_span;
     uint32_t events_generation;
+    // what seq_events_changed last saw
+    uint32_t events_generation_polled;
 } SEQ_CLIP;
 
 // one kind's items, NULL for an empty slot - a new item takes the first one.
@@ -522,6 +524,15 @@ uint32_t seq_clip_ticks(SEQUENCER *seq, int clip_id) {
     return clip ? clip_ticks(clip) : 0;
 }
 
+uint32_t seq_clip_play_state(SEQUENCER *seq, int clip_id, uint32_t *out_tick) {
+    (void)seq;
+    (void)clip_id;
+    if (out_tick)
+        *out_tick = 0;
+    // no track plays its clips yet
+    return 0;
+}
+
 // a pre-edit event's place in the edit's work array
 typedef struct {
     uint32_t id;
@@ -566,25 +577,48 @@ static size_t events_first_at(const SEQ_EVENT *events, size_t n,
     return lo;
 }
 
+void seq_events_iter_init(SEQUENCER *seq, int clip_id, uint32_t from,
+                          uint32_t to, uint32_t kinds, SEQ_EVENTS_ITER *it) {
+    if (!it)
+        return;
+    *it = (SEQ_EVENTS_ITER){0};
+    SEQ_CLIP *clip = clip_get(seq, clip_id);
+    if (!clip || from >= to)
+        return;
+    // an event starting before reach ends before from
+    uint32_t reach =
+        from >= clip->event_span ? from - clip->event_span + 1 : 0;
+    it->events = clip->events;
+    it->count = clip->event_count;
+    it->at = events_first_at(clip->events, clip->event_count, reach);
+    it->from = from;
+    it->to = to;
+    it->kinds = kinds;
+}
+
+const SEQ_EVENT *seq_events_iter_next(SEQ_EVENTS_ITER *it) {
+    if (!it)
+        return NULL;
+    while (it->at < it->count && it->events[it->at].start < it->to) {
+        const SEQ_EVENT *ev = &it->events[it->at++];
+        if ((it->kinds & SEQ_KIND_BIT(ev->kind)) &&
+            (uint64_t)ev->start + event_span(ev) > it->from)
+            return ev;
+    }
+    return NULL;
+}
+
 size_t seq_events_query(SEQUENCER *seq, int clip_id, uint32_t from,
                         uint32_t to, uint32_t kinds, SEQ_EVENT *out,
                         size_t cap) {
-    SEQ_CLIP *clip = clip_get(seq, clip_id);
-    if (!clip || from >= to || (cap > 0 && !out))
+    if (cap > 0 && !out)
         return 0;
-    uint32_t reach =
-        from >= clip->event_span ? from - clip->event_span + 1 : 0;
+    SEQ_EVENTS_ITER it;
+    seq_events_iter_init(seq, clip_id, from, to, kinds, &it);
     size_t total = 0;
-    for (size_t i = events_first_at(clip->events, clip->event_count, reach);
-         i < clip->event_count && clip->events[i].start < to; i++) {
-        const SEQ_EVENT *ev = &clip->events[i];
-        if (!(kinds & SEQ_KIND_BIT(ev->kind)) ||
-            (uint64_t)ev->start + event_span(ev) <= from)
-            continue;
+    for (const SEQ_EVENT *ev; (ev = seq_events_iter_next(&it)); total++)
         if (total < cap)
             out[total] = *ev;
-        total++;
-    }
     return total;
 }
 
@@ -642,28 +676,29 @@ static void notes_trim(SEQ_EVENT *work, size_t n) {
     }
 }
 
-int seq_events_edit(SEQUENCER *seq, int clip_id, SEQ_EDIT *edits,
-                    size_t count) {
+SeqEventsResult seq_events_edit(SEQUENCER *seq, int clip_id, SEQ_EDIT *edits,
+                                size_t count) {
     SEQ_CLIP *clip = clip_get(seq, clip_id);
     if (!clip || (count > 0 && !edits))
-        return -1;
+        return SEQ_EVENTS_ERR_INVALID;
     if (count == 0)
-        return 0;
+        return SEQ_EVENTS_OK;
     size_t inserts = 0;
     for (size_t i = 0; i < count; i++) {
         SeqEditOp op = edits[i].op;
         if (op != SEQ_EDIT_INSERT && op != SEQ_EDIT_REMOVE &&
             op != SEQ_EDIT_SET)
-            return -1;
+            return SEQ_EVENTS_ERR_INVALID;
         if (op != SEQ_EDIT_REMOVE && edits[i].event.kind != SEQ_EVENT_NOTE)
-            return -1;
+            return SEQ_EVENTS_ERR_INVALID;
         if (op == SEQ_EDIT_INSERT)
             inserts++;
     }
     size_t n = clip->event_count;
     if (inserts > UINT32_MAX - next_event_id ||
         inserts > SIZE_MAX / sizeof(SEQ_EVENT) - n)
-        return -1;
+        return SEQ_EVENTS_ERR_ALLOC;
+    SeqEventsResult res = SEQ_EVENTS_ERR_ALLOC;
     SEQ_EVENT *work = malloc(sizeof(SEQ_EVENT) * (n + inserts));
     SEQ_ID_AT *index = n > 0 ? malloc(sizeof(SEQ_ID_AT) * n) : NULL;
     if (!work || (n > 0 && !index))
@@ -687,8 +722,10 @@ int seq_events_edit(SEQUENCER *seq, int clip_id, SEQ_EDIT *edits,
             continue;
         }
         SEQ_EVENT *was = work_find(index, n, work, ev.id);
-        if (!was)
+        if (!was) {
+            res = SEQ_EVENTS_ERR_ID;
             goto fail;
+        }
         if (edits[i].op == SEQ_EDIT_REMOVE) {
             was->id = 0;
             continue;
@@ -715,7 +752,7 @@ int seq_events_edit(SEQUENCER *seq, int clip_id, SEQ_EDIT *edits,
         same = event_same(&work[i], &clip->events[i]);
     if (same) {
         free(work);
-        return 0;
+        return SEQ_EVENTS_OK;
     }
     free(clip->events);
     if (kept == 0) {
@@ -729,14 +766,22 @@ int seq_events_edit(SEQUENCER *seq, int clip_id, SEQ_EDIT *edits,
     for (size_t i = 0; i < count; i++)
         if (edits[i].op == SEQ_EDIT_INSERT)
             edits[i].event.id = ++next_event_id;
-    return 0;
+    return SEQ_EVENTS_OK;
 fail:
     free(work);
     free(index);
-    return -1;
+    return res;
 }
 
 uint32_t seq_events_generation(SEQUENCER *seq, int clip_id) {
     SEQ_CLIP *clip = clip_get(seq, clip_id);
     return clip ? clip->events_generation : 0;
+}
+
+bool seq_events_changed(SEQUENCER *seq, int clip_id) {
+    SEQ_CLIP *clip = clip_get(seq, clip_id);
+    if (!clip || clip->events_generation == clip->events_generation_polled)
+        return false;
+    clip->events_generation_polled = clip->events_generation;
+    return true;
 }

@@ -1660,14 +1660,109 @@ static DataActionResult cx_clip_action_do(void *user_data, void *root_user_data,
     return seq_clip_remove(seq, clip) == 0 ? DATA_ACTION_OK
                                            : DATA_ACTION_ERR_DATA;
 }
+
+// the contract's numbers are the sequencer's, so kinds, kind masks, ops and
+// play flags pass through as they are
+_Static_assert(DATA_SEQ_PPQ == SEQ_PPQ, "ticks per quarter");
+_Static_assert((int)DATA_SEQ_NOTE == (int)SEQ_EVENT_NOTE, "event kinds");
+_Static_assert((int)DATA_SEQ_EDIT_INSERT == (int)SEQ_EDIT_INSERT &&
+                   (int)DATA_SEQ_EDIT_REMOVE == (int)SEQ_EDIT_REMOVE &&
+                   (int)DATA_SEQ_EDIT_SET == (int)SEQ_EDIT_SET,
+               "edit ops");
+_Static_assert(DATA_SEQ_PLAYING == SEQ_CLIP_PLAYING &&
+                   DATA_SEQ_QUEUED == SEQ_CLIP_QUEUED,
+               "play flags");
+
+static DataSeqEvent seq_event_to_data(const SEQ_EVENT *ev) {
+    return (DataSeqEvent){
+        .id = ev->id,
+        .start = ev->start,
+        .length = ev->length,
+        .kind = ev->kind,
+        .number = ev->number,
+        .value = ev->value,
+    };
+}
+static SEQ_EVENT seq_event_from_data(const DataSeqEvent *ev) {
+    return (SEQ_EVENT){
+        .id = ev->id,
+        .start = ev->start,
+        .length = ev->length,
+        .kind = ev->kind,
+        .number = ev->number,
+        .value = ev->value,
+    };
+}
+static size_t cx_clip_seq_query(void *user_data, uint32_t from, uint32_t to,
+                                uint32_t kinds, DataSeqEvent *out,
+                                size_t cap) {
+    SEQUENCER *seq;
+    int clip;
+    if ((cap > 0 && !out) || !seq_clip_resolve(user_data, &seq, &clip))
+        return 0;
+    SEQ_EVENTS_ITER it;
+    seq_events_iter_init(seq, clip, from, to, kinds, &it);
+    size_t total = 0;
+    for (const SEQ_EVENT *ev; (ev = seq_events_iter_next(&it)); total++)
+        if (total < cap)
+            out[total] = seq_event_to_data(ev);
+    return total;
+}
+static DataActionResult cx_clip_seq_edit(void *user_data, DataSeqEdit *edits,
+                                         size_t count) {
+    SEQUENCER *seq;
+    int clip;
+    if ((count > 0 && !edits) || !seq_clip_resolve(user_data, &seq, &clip))
+        return DATA_ACTION_ERR_INVALID;
+    if (count == 0)
+        return DATA_ACTION_OK;
+    if (count > SIZE_MAX / sizeof(SEQ_EDIT))
+        return DATA_ACTION_ERR_DATA;
+    SEQ_EDIT *copy = malloc(sizeof(SEQ_EDIT) * count);
+    if (!copy)
+        return DATA_ACTION_ERR_DATA;
+    for (size_t i = 0; i < count; i++)
+        copy[i] = (SEQ_EDIT){
+            .op = (SeqEditOp)edits[i].op,
+            .event = seq_event_from_data(&edits[i].event),
+        };
+    SeqEventsResult res = seq_events_edit(seq, clip, copy, count);
+    // the module writes back only an applied INSERT's id
+    for (size_t i = 0; i < count; i++)
+        edits[i].event.id = copy[i].event.id;
+    free(copy);
+    switch (res) {
+    case SEQ_EVENTS_OK:
+        return DATA_ACTION_OK;
+    case SEQ_EVENTS_ERR_ID:
+        return DATA_ACTION_ERR_STALE;
+    case SEQ_EVENTS_ERR_ALLOC:
+        return DATA_ACTION_ERR_DATA;
+    case SEQ_EVENTS_ERR_INVALID:
+        break;
+    }
+    return DATA_ACTION_ERR_INVALID;
+}
+static bool cx_clip_playhead(void *user_data, DataSeqPlayhead *out) {
+    SEQUENCER *seq;
+    int clip;
+    if (!out || !seq_clip_resolve(user_data, &seq, &clip))
+        return false;
+    out->flags = seq_clip_play_state(seq, clip, &out->tick);
+    return true;
+}
 static const DataOps cx_clip_ops = {
-    .capabilities = DATA_CAP_NAME | DATA_CAP_CHILDREN | DATA_CAP_ACTIONS,
+    .capabilities = DATA_CAP_NAME | DATA_CAP_CHILDREN | DATA_CAP_ACTIONS |
+                    DATA_CAP_SEQ_EVENTS | DATA_CAP_PLAYHEAD,
     .id = cx_clip_id,
     .name = cx_clip_name,
     .child_count = cx_clip_child_count,
     .child_at = cx_clip_child_at,
     .action_list = cx_clip_action_list,
     .action_do = cx_clip_action_do,
+    .seq_query = cx_clip_seq_query,
+    .seq_edit = cx_clip_seq_edit,
+    .playhead = cx_clip_playhead,
 };
 
 // a sequencer track: its params, then its clips. user_data is the handle from
@@ -3168,9 +3263,14 @@ void app_data_update(void *root_user_data) {
     for (unsigned int i = 0; i < seq_track_slots(app_data->seq); i++)
         app_data_push_param_changes(app_data,
                                     seq_track_params(app_data->seq, (int)i));
-    for (unsigned int i = 0; i < seq_clip_slots(app_data->seq); i++)
+    for (unsigned int i = 0; i < seq_clip_slots(app_data->seq); i++) {
         app_data_push_param_changes(app_data,
                                     seq_clip_params(app_data->seq, (int)i));
+        if (seq_events_changed(app_data->seq, (int)i))
+            app_data_push_event(
+                app_data, DATA_EVENT_CHANGED,
+                MAKE_ID(DATA_NS_SEQ_CLIP, seq_clip_uid(app_data->seq, (int)i)));
+    }
 }
 
 void app_stop_and_clean(void *root_user_data) {

@@ -156,6 +156,22 @@ uint64_t ui_layer_context_group_key(UI_LAYER* ui_layer, ContextId context);
 // the latency the context adds in frames (e.g. a plugin), 0 for none
 uint32_t ui_layer_context_latency(UI_LAYER* ui_layer, ContextId context);
 
+// SEQUENCER EVENTS - pass-throughs to app_intrf's nav_cx_seq_* /
+// nav_cx_playhead, see data_seq.h.
+// the context's events overlapping [from, to) whose kind is in kinds: how
+// many match, up to cap written to out
+size_t ui_layer_context_seq_query(UI_LAYER *ui_layer, ContextId context,
+                                  uint32_t from, uint32_t to, uint32_t kinds,
+                                  DataSeqEvent *out, size_t cap);
+// apply a batch of edits, all or none, reconciled before it returns
+DataActionResult ui_layer_context_seq_edit(UI_LAYER *ui_layer,
+                                           ContextId context,
+                                           DataSeqEdit *edits, size_t count);
+// where the context plays - poll it per frame. false (*out zeroed) for a
+// context without one
+bool ui_layer_context_playhead(UI_LAYER *ui_layer, ContextId context,
+                               DataSeqPlayhead *out);
+
 // ACTIONS - thin pass-throughs to app_intrf's nav_cx_* (see data_actions.h
 // for the full contract and struct docs, and app_intrf.h for the flow).
 // fill *out with up to cap available actions for context.

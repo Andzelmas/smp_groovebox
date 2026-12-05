@@ -12,16 +12,6 @@
 #include <stdlib.h>
 #include <sys/types.h>
 
-// TODO integrate the internal graph fully
-// TODO internal transport
-// TODO latency
-// TODO posix_fd and timer_support for clap plugins
-// TODO params config files
-// TODO lv2, clap native gui.
-// TODO SAVING should be on the app_data layer. Implement with data_action (save
-// on root context and the different modules)
-// TODO types.h and structs.h merge/cleanup
-
 /*  TODO another ui implementation: clay or other lib with graphical intrf
  * (maybe vulkan or opengl?)*/
 
@@ -676,6 +666,43 @@ uint32_t nav_cx_latency(APP_INTRF* app_intrf, ContextId context){
     if(!cx)
         return 0;
     return data_latency(&cx->data);
+}
+
+size_t nav_cx_seq_query(APP_INTRF *app_intrf, ContextId context, uint32_t from,
+                        uint32_t to, uint32_t kinds, DataSeqEvent *out,
+                        size_t cap) {
+    if (!app_intrf || context == CONTEXT_ID_NULL)
+        return 0;
+    CX *cx = ht_get(app_intrf->cx_hashtable, context);
+    if (!cx)
+        return 0;
+    return data_seq_query(&cx->data, from, to, kinds, out, cap);
+}
+
+DataActionResult nav_cx_seq_edit(APP_INTRF *app_intrf, ContextId context,
+                                 DataSeqEdit *edits, size_t count) {
+    if (!app_intrf || context == CONTEXT_ID_NULL)
+        return DATA_ACTION_ERR_INVALID;
+    CX *cx = ht_get(app_intrf->cx_hashtable, context);
+    if (!cx)
+        return DATA_ACTION_ERR_INVALID;
+    DataActionResult result = data_seq_edit(&cx->data, edits, count);
+    app_intrf_sync(app_intrf);
+    return result;
+}
+
+bool nav_cx_playhead(APP_INTRF *app_intrf, ContextId context,
+                     DataSeqPlayhead *out) {
+    if (!out)
+        return false;
+    out->tick = 0;
+    out->flags = 0;
+    if (!app_intrf || context == CONTEXT_ID_NULL)
+        return false;
+    CX *cx = ht_get(app_intrf->cx_hashtable, context);
+    if (!cx)
+        return false;
+    return data_playhead(&cx->data, out);
 }
 
 // ACTIONS - pure pass-throughs: resolve context to its CX, call through to

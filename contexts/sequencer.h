@@ -61,6 +61,31 @@ typedef struct {
     SEQ_EVENT event;
 } SEQ_EDIT;
 
+typedef enum {
+    SEQ_EVENTS_OK = 0,
+    // no clip, or a kind or op not accepted
+    SEQ_EVENTS_ERR_INVALID = -1,
+    // an id the clip does not have, or this call removed
+    SEQ_EVENTS_ERR_ID = -2,
+    // a failed allocation, or the event ids ran out
+    SEQ_EVENTS_ERR_ALLOC = -3,
+} SeqEventsResult;
+
+// walks a query's matches, see seq_events_iter_init. Fields are private
+typedef struct {
+    const SEQ_EVENT *events;
+    size_t count;
+    size_t at;
+    uint32_t from;
+    uint32_t to;
+    uint32_t kinds;
+} SEQ_EVENTS_ITER;
+
+// seq_clip_play_state's flags. PLAYING and QUEUED: it starts again at the
+// next boundary
+#define SEQ_CLIP_PLAYING (1u << 0)
+#define SEQ_CLIP_QUEUED (1u << 1)
+
 // a track's node goes on graph, owned by (track_tag, the track's uid). NULL
 // on failure
 SEQUENCER *seq_init(GRAPH *graph, uint64_t track_tag);
@@ -116,23 +141,33 @@ bool seq_clip_resolve(void *handle, SEQUENCER **out_seq, int *out_clip_id);
 // the clip's length in ticks, from its params as they are now. Events past
 // it are kept. 0 on error
 uint32_t seq_clip_ticks(SEQUENCER *seq, int clip_id);
+// SEQ_CLIP_PLAYING / SEQ_CLIP_QUEUED, *out_tick the clip tick while it plays
+// (0 otherwise). 0 on error
+uint32_t seq_clip_play_state(SEQUENCER *seq, int clip_id, uint32_t *out_tick);
 
 // A clip's events, sorted by start then id. After every edit a NOTE ends at
 // the start of the next NOTE of its pitch, and of two at one start only the
 // newer is kept.
-// writes up to cap of the events overlapping [from, to) whose kind is in
-// kinds, in order - a length 0 counts as 1 tick. Returns how many match,
-// however many were written. out may be NULL for cap 0. 0 on error
+// it walks the events overlapping [from, to) whose kind is in kinds, in order
+// - a length 0 counts as 1 tick. Valid until the clip's next edit or removal.
+// Yields nothing for no clip or an empty range
+void seq_events_iter_init(SEQUENCER *seq, int clip_id, uint32_t from,
+                          uint32_t to, uint32_t kinds, SEQ_EVENTS_ITER *it);
+// the next match, NULL past the last
+const SEQ_EVENT *seq_events_iter_next(SEQ_EVENTS_ITER *it);
+// writes up to cap of the iterator's matches. Returns how many match, however
+// many were written. out may be NULL for cap 0. 0 on error
 size_t seq_events_query(SEQUENCER *seq, int clip_id, uint32_t from,
                         uint32_t to, uint32_t kinds, SEQ_EVENT *out,
                         size_t cap);
 // applies the edits in order, all or none. REMOVE and SET name events the
 // clip had before the call. Only NOTE is accepted. Pitch and velocity are
 // clamped to their ranges; an INSERT's start and length to the clip's ticks,
-// a SET's only where it changes them. Returns 0, each INSERT's event.id set.
-// -1, nothing changed: an id the clip does not have (or this call removed),
-// a kind or op not accepted, or a failed allocation
-int seq_events_edit(SEQUENCER *seq, int clip_id, SEQ_EDIT *edits,
-                    size_t count);
+// a SET's only where it changes them. SEQ_EVENTS_OK sets each INSERT's
+// event.id; on an error nothing changed
+SeqEventsResult seq_events_edit(SEQUENCER *seq, int clip_id, SEQ_EDIT *edits,
+                                size_t count);
 // moves when an edit changed the clip's events. 0 on error, as for a new clip
 uint32_t seq_events_generation(SEQUENCER *seq, int clip_id);
+// did the generation move since the last call. Check-and-clear
+bool seq_events_changed(SEQUENCER *seq, int clip_id);

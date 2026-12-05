@@ -824,6 +824,39 @@ uint32_t ui_layer_context_latency(UI_LAYER* ui_layer, ContextId context){
     return nav_cx_latency(ui_layer->app_intrf, context);
 }
 
+size_t ui_layer_context_seq_query(UI_LAYER *ui_layer, ContextId context,
+                                  uint32_t from, uint32_t to, uint32_t kinds,
+                                  DataSeqEvent *out, size_t cap)
+{
+    if (!ui_layer)
+        return 0;
+
+    return nav_cx_seq_query(ui_layer->app_intrf, context, from, to, kinds,
+                            out, cap);
+}
+
+DataActionResult ui_layer_context_seq_edit(UI_LAYER *ui_layer,
+                                           ContextId context,
+                                           DataSeqEdit *edits, size_t count)
+{
+    if (!ui_layer)
+        return DATA_ACTION_ERR_INVALID;
+
+    return nav_cx_seq_edit(ui_layer->app_intrf, context, edits, count);
+}
+
+bool ui_layer_context_playhead(UI_LAYER *ui_layer, ContextId context,
+                               DataSeqPlayhead *out)
+{
+    if (!ui_layer) {
+        if (out)
+            *out = (DataSeqPlayhead){0};
+        return false;
+    }
+
+    return nav_cx_playhead(ui_layer->app_intrf, context, out);
+}
+
 // context available actions
 size_t ui_layer_context_actions(UI_LAYER *ui_layer, ContextId context,
                                 DataAction *out, size_t cap)
