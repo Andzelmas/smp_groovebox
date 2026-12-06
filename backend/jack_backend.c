@@ -1327,8 +1327,8 @@ void audio_backend_clean(AUDIO_BACKEND *jack_data) {
     if (jack_data->client != NULL)
         jack_client_close(jack_data->client);
     // the graph outlives the backend
-    graph_node_remove(jack_data->graph, jack_data->in_node);
-    graph_node_remove(jack_data->graph, jack_data->out_node);
+    graph_node_remove(jack_data->graph, jack_data->in_node, NULL);
+    graph_node_remove(jack_data->graph, jack_data->out_node, NULL);
     ports_cache_clear(jack_data);
     intern_clean(&jack_data->idents);
     port_owners_clean(jack_data);

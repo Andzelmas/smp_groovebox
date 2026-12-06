@@ -56,7 +56,7 @@ static const char *clap_paths[] = {"/usr/lib/clap", "~/.clap", NULL};
 extern char **environ;
 
 // how many clap plugins can there be in the plugin array
-#define MAX_INSTANCES 5
+#define MAX_INSTANCES 256
 // how many fds one plugin can register through posix-fd-support
 #define CLAP_PLUG_FDS_MAX 16
 // how many timers one plugin can register through timer-support
@@ -279,10 +279,11 @@ typedef struct _clap_plug_plug {
 
 // the main clap struct
 typedef struct _clap_plug_info {
-    // array with single clap plugins. there can be gaps (a plugin removed from
-    // the middle); clap_plug_plugin_return() walks the occupied slots in order
-    // for the UI.
+    // array with single clap plugins, with gaps where a plugin was removed
     struct _clap_plug_plug plugins[MAX_INSTANCES];
+    // [main-thread] the loaded plugins' ids in load order
+    int order[MAX_INSTANCES];
+    unsigned int order_count;
     bool plugins_dirty; // did plugins array change?
     uint32_t
         next_plug_uid; // monotonic counter for CLAP_PLUG_PLUG.uid, never reset
@@ -347,10 +348,8 @@ clap_plug_return_plug_id_with_same_plug_entry(CLAP_PLUG_INFO *plug_data,
     if (!plug->plug_entry)
         return -1;
 
-    for (unsigned int plug_num = 0; plug_num < MAX_INSTANCES; plug_num++) {
-        CLAP_PLUG_PLUG *cur_plug = &(plug_data->plugins[plug_num]);
-        if (!cur_plug)
-            continue;
+    for (unsigned int i = 0; i < plug_data->order_count; i++) {
+        CLAP_PLUG_PLUG *cur_plug = &(plug_data->plugins[plug_data->order[i]]);
         if (cur_plug->id == plug->id)
             continue;
         if (cur_plug->plug_entry != plug->plug_entry)
@@ -1653,6 +1652,18 @@ static int clap_plug_wake_epoll_ctl(CLAP_PLUG_INFO *plug_data, int op, int fd,
     return epoll_ctl(plug_data->wake_epoll_fd, op, fd, &ev);
 }
 
+// an id not in the order (a failed load) is left as is
+static void clap_plug_order_take(CLAP_PLUG_INFO *plug_data, int id) {
+    for (unsigned int i = 0; i < plug_data->order_count; i++) {
+        if (plug_data->order[i] != id)
+            continue;
+        plug_data->order_count--;
+        memmove(&plug_data->order[i], &plug_data->order[i + 1],
+                sizeof(int) * (plug_data->order_count - i));
+        return;
+    }
+}
+
 // clean the single plugin struct
 // before calling this the plug_inst_processing should be == 0
 static int clap_plug_plug_clean(CLAP_PLUG_INFO *plug_data, int plug_id) {
@@ -1709,7 +1720,7 @@ static int clap_plug_plug_clean(CLAP_PLUG_INFO *plug_data, int plug_id) {
     // clean the note ports
     clap_plug_note_ports_destroy(plug_data, &(plug->input_note_ports));
     clap_plug_note_ports_destroy(plug_data, &(plug->output_note_ports));
-    graph_node_remove(plug_data->graph, plug->node);
+    graph_node_remove(plug_data->graph, plug->node, NULL);
     plug->node = NULL;
     plug->latency = 0;
     plug->latency_changed = false;
@@ -1731,6 +1742,7 @@ static int clap_plug_plug_clean(CLAP_PLUG_INFO *plug_data, int plug_id) {
     plug->presets_built = false;
 
     plug->plug_inst_id = -1;
+    clap_plug_order_take(plug_data, plug_id);
     plug_data->plugins_dirty = true;
 
     return 0;
@@ -2137,10 +2149,8 @@ int clap_plug_audio_config_set(CLAP_PLUG_INFO *plug_data, SAMPLE_T sample_rate,
     // [audio-thread] reads the sizes for a processing plugin, so every plugin
     // stops before they change
     bool was_activated[MAX_INSTANCES] = {false};
-    for (int i = 0; i < MAX_INSTANCES; i++) {
-        CLAP_PLUG_PLUG *plug = &(plug_data->plugins[i]);
-        if (!plug->plug_inst)
-            continue;
+    for (unsigned int i = 0; i < plug_data->order_count; i++) {
+        CLAP_PLUG_PLUG *plug = &(plug_data->plugins[plug_data->order[i]]);
         context_sub_wait_for_stop(plug_data->control_data, (void *)plug);
         was_activated[i] = plug->plug_inst_activated == 1;
         clap_plug_deactivate(plug);
@@ -2150,8 +2160,8 @@ int clap_plug_audio_config_set(CLAP_PLUG_INFO *plug_data, SAMPLE_T sample_rate,
     plug_data->max_buffer_size = max_buffer_size;
     // the others take the values when they activate
     int result = 0;
-    for (int i = 0; i < MAX_INSTANCES; i++) {
-        CLAP_PLUG_PLUG *plug = &(plug_data->plugins[i]);
+    for (unsigned int i = 0; i < plug_data->order_count; i++) {
+        CLAP_PLUG_PLUG *plug = &(plug_data->plugins[plug_data->order[i]]);
         if (!was_activated[i] ||
             clap_plug_activate_start_processing((void *)plug) == 0)
             continue;
@@ -2386,16 +2396,6 @@ int clap_read_ui_to_rt_messages(CLAP_PLUG_INFO *plug_data) {
         return -1;
     // process the sys messages (stop, start plugin and similar)
     context_sub_process_rt(plug_data->control_data);
-
-    // read the param messages for plugins on the [audio-thread]
-    for (unsigned int i = 0; i < MAX_INSTANCES; i++) {
-        CLAP_PLUG_PLUG *cur_plug = &(plug_data->plugins[i]);
-        if (cur_plug->plug_inst_processing == 0)
-            continue;
-        if (!cur_plug->plug_inst)
-            continue;
-        param_msgs_process(cur_plug->plug_params, 1);
-    }
     return 0;
 }
 
@@ -2406,10 +2406,8 @@ int clap_read_rt_to_ui_messages(CLAP_PLUG_INFO *plug_data) {
     context_sub_process_ui(plug_data->control_data);
     // read the param messages and handle the plugin requests on the
     // [main-thread]
-    for (unsigned int i = 0; i < MAX_INSTANCES; i++) {
-        CLAP_PLUG_PLUG *cur_plug = &(plug_data->plugins[i]);
-        if (!cur_plug->plug_inst)
-            continue;
+    for (unsigned int i = 0; i < plug_data->order_count; i++) {
+        CLAP_PLUG_PLUG *cur_plug = &(plug_data->plugins[plug_data->order[i]]);
         param_msgs_process(cur_plug->plug_params, 0);
         unsigned int in_dropped =
             atomic_exchange(&cur_plug->in_events_dropped, 0U);
@@ -2540,6 +2538,7 @@ CLAP_PLUG_INFO *clap_plug_init(uint32_t min_buffer_size,
     // init the plugins array
     plug_data->plugins_dirty = false;
     plug_data->next_plug_uid = 0;
+    plug_data->order_count = 0;
     for (int i = 0; i < (MAX_INSTANCES); i++) {
         CLAP_PLUG_PLUG *plug = &(plug_data->plugins[i]);
         plug->clap_host_info = clap_info_host;
@@ -2591,8 +2590,9 @@ static void clap_plug_entry_open(CLAP_PLUG_INFO *plug_data,
         return;
     }
 
-    for (unsigned int plug_num = 0; plug_num < MAX_INSTANCES; plug_num++) {
-        const CLAP_PLUG_PLUG *cur_plug = &plug_data->plugins[plug_num];
+    for (unsigned int i = 0; i < plug_data->order_count; i++) {
+        const CLAP_PLUG_PLUG *cur_plug =
+            &plug_data->plugins[plug_data->order[i]];
         if (cur_plug->id == plug->id || cur_plug->plug_entry != plug_entry)
             continue;
         dlclose(handle);
@@ -3145,9 +3145,9 @@ int clap_plug_preset_save(void *plug, const char *name) {
                                    CLAP_STATE_CONTEXT_FOR_PRESET))
         return -1;
     // into the lists already built - building one again runs the scanner
-    for (int i = 0; i < MAX_INSTANCES; i++) {
-        CLAP_PLUG_PLUG *other = &plug_data->plugins[i];
-        if (!other->plug_inst || !other->presets_built ||
+    for (unsigned int i = 0; i < plug_data->order_count; i++) {
+        CLAP_PLUG_PLUG *other = &plug_data->plugins[plug_data->order[i]];
+        if (!other->presets_built ||
             strcmp(other->plugin_id, cur_plug->plugin_id) != 0)
             continue;
         clap_plug_user_preset_add(other, path);
@@ -3180,8 +3180,8 @@ int clap_plug_plugin_list_init(CLAP_PLUG_INFO *plug_data) {
     if (!plug_data)
         return -1;
     // a rescan is also how new preset files of a loaded plugin show up
-    for (int i = 0; i < MAX_INSTANCES; i++)
-        clap_plug_presets_clear(&plug_data->plugins[i]);
+    for (unsigned int i = 0; i < plug_data->order_count; i++)
+        clap_plug_presets_clear(&plug_data->plugins[plug_data->order[i]]);
     // checked first, so a list that cannot be rebuilt is kept
     CLAP_SCAN scan = {0};
     if (!clap_scan_find_scanner(scan.scanner, sizeof(scan.scanner))) {
@@ -3282,12 +3282,12 @@ static void clap_plug_set_display_name(CLAP_PLUG_PLUG *plug) {
     const char *name = plug->plug_inst->desc->name;
     if (!name)
         name = "";
+    const CLAP_PLUG_INFO *plug_data = plug->plug_data;
     uint32_t used[MAX_INSTANCES];
     size_t used_count = 0;
-    for (unsigned int i = 0; i < MAX_INSTANCES; i++) {
-        const CLAP_PLUG_PLUG *other = &plug->plug_data->plugins[i];
-        if (other != plug && other->plug_inst &&
-            strcmp(other->name + other->name_at, name) == 0)
+    for (unsigned int i = 0; i < plug_data->order_count; i++) {
+        const CLAP_PLUG_PLUG *other = &plug_data->plugins[plug_data->order[i]];
+        if (other != plug && strcmp(other->name + other->name_at, name) == 0)
             used[used_count++] = other->name_num;
     }
     plug->name_num = str_numbered_name(plug->name, sizeof(plug->name), name,
@@ -3326,11 +3326,11 @@ uint32_t clap_plug_load_and_activate(void *plugin_item) {
     // plugin there
     int id = -1;
     for (int i = 0; i < (MAX_INSTANCES); i++) {
-        CLAP_PLUG_PLUG cur_plug = plug_data->plugins[i];
+        const CLAP_PLUG_PLUG *cur_plug = &(plug_data->plugins[i]);
         // if there is an plugin entry point the slot is not empty
-        if (cur_plug.plug_entry)
+        if (cur_plug->plug_entry)
             continue;
-        id = cur_plug.id;
+        id = cur_plug->id;
         break;
     }
 
@@ -3494,27 +3494,16 @@ uint32_t clap_plug_load_and_activate(void *plugin_item) {
     // start processing the plugin
     clap_plug_activate_start_processing((void *)plug);
 
+    plug_data->order[plug_data->order_count++] = plug->id;
     plug_data->plugins_dirty = true;
 
     return plug->uid;
 }
 
 void *clap_plug_plugin_return(CLAP_PLUG_INFO *plug_data, unsigned int idx) {
-    if (!plug_data)
+    if (!plug_data || idx >= plug_data->order_count)
         return NULL;
-
-    // the plugins array can have gaps, walk the occupied slots in order and
-    // return the idx-th one; NULL once idx is past the last occupied slot
-    unsigned int found = 0;
-    for (unsigned int i = 0; i < MAX_INSTANCES; i++) {
-        CLAP_PLUG_PLUG *cur_plug = &(plug_data->plugins[i]);
-        if (!cur_plug->plug_inst)
-            continue;
-        if (found == idx)
-            return (void *)cur_plug;
-        found++;
-    }
-    return NULL;
+    return (void *)&(plug_data->plugins[plug_data->order[idx]]);
 }
 
 const char *clap_plug_plugin_name(void *plug) {
@@ -3893,6 +3882,8 @@ bool clap_plug_plugin_process_rt(void *plug_ptr, NFRAMES_T nframes) {
     // do nothing if the plugin is completely stopped
     if (plug->plug_inst_processing == 0)
         return false;
+    // the param messages, also on a cycle skipped below
+    param_msgs_process(plug->plug_params, 1);
     CLAP_PLUG_INFO *plug_data = plug->plug_data;
     // not what it was activated for - a buffer size change, until its restart
     if (nframes < plug_data->min_buffer_size ||
@@ -3994,9 +3985,9 @@ bool clap_plug_plugin_process_rt(void *plug_ptr, NFRAMES_T nframes) {
 void clap_plug_clean_memory(CLAP_PLUG_INFO *plug_data) {
     if (!plug_data)
         return;
-    for (int i = 0; i < MAX_INSTANCES; i++) {
-        clap_plug_plug_clean(plug_data, i);
-    }
+    while (plug_data->order_count > 0)
+        clap_plug_plug_clean(plug_data,
+                             plug_data->order[plug_data->order_count - 1]);
 
     context_sub_clean(plug_data->control_data);
 

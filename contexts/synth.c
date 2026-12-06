@@ -1218,7 +1218,7 @@ static int synth_clean_osc(SYNTH_DATA *synth_data, SYNTH_OSC *synth_osc) {
         synth_osc->osc_voices = NULL;
     }
     // its ports go with it
-    graph_node_remove(synth_data->graph, synth_osc->node);
+    graph_node_remove(synth_data->graph, synth_osc->node, NULL);
     synth_osc->node = NULL;
     free(synth_osc->ports);
     synth_osc->ports = NULL;

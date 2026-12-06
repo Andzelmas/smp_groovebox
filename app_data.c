@@ -3177,6 +3177,8 @@ void app_data_update(void *root_user_data) {
     app_wake_hwin_watch(app_data);
     app_audio_config_update(app_data);
     graph_compensation_set(app_data->graph, transport_pdc(app_data->transport));
+    // the tracks' clips as they are now, before a new track's node runs
+    seq_update(app_data->seq);
     // publish what the contexts changed in the graph, free what the audio
     // thread no longer runs
     graph_plan_update(app_data->graph);

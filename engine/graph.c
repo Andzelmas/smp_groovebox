@@ -67,6 +67,10 @@ struct _graph_node {
     GRAPH_PORT **ports;
     size_t port_count;
     size_t port_max;
+    // removed with a release: released once the ack reaches free_at
+    GRAPH_RELEASE_FN release;
+    GRAPH_NODE *retired_next;
+    unsigned int free_at;
 };
 
 // one port of a plan node, its buffers copied from the GRAPH_PORT
@@ -223,6 +227,7 @@ struct _graph {
     GRAPH_PLAN *retired_plans;
     GRAPH_PORT *retired_ports;
     RETIRED_BUFS *retired_bufs;
+    GRAPH_NODE *retired_nodes;
     // the plan gen graph_delay_clamps_take last reported
     unsigned int clamps_taken;
 };
@@ -350,6 +355,24 @@ static void port_retire(GRAPH *graph, GRAPH_PORT *port) {
     graph->retired_ports = port;
 }
 
+static void node_release(GRAPH_NODE *node) {
+    if (node->release)
+        node->release(node->user_data);
+    free(node);
+}
+
+// a removed node: a published plan may still run its process, the next one
+// does not
+static void node_retire(GRAPH *graph, GRAPH_NODE *node) {
+    if (graph->plan_gen == 0 || !node->release) {
+        node_release(node);
+        return;
+    }
+    node->free_at = graph->plan_gen + 1;
+    node->retired_next = graph->retired_nodes;
+    graph->retired_nodes = node;
+}
+
 static void line_release(DELAY_LINE *line) {
     if (line && --line->plans == 0)
         free(line);
@@ -434,6 +457,15 @@ static void retired_reclaim(GRAPH *graph) {
         *p = old->retired_next;
         retired_bufs_free(old);
     }
+    for (GRAPH_NODE **p = &graph->retired_nodes; *p;) {
+        GRAPH_NODE *node = *p;
+        if (node->free_at > ack) {
+            p = &node->retired_next;
+            continue;
+        }
+        *p = node->retired_next;
+        node_release(node);
+    }
 }
 
 GRAPH *graph_new(uint32_t max_buffer_size) {
@@ -483,6 +515,11 @@ void graph_free(GRAPH *graph) {
         RETIRED_BUFS *next = graph->retired_bufs->retired_next;
         retired_bufs_free(graph->retired_bufs);
         graph->retired_bufs = next;
+    }
+    while (graph->retired_nodes) {
+        GRAPH_NODE *next = graph->retired_nodes->retired_next;
+        node_release(graph->retired_nodes);
+        graph->retired_nodes = next;
     }
     free(graph->silence);
     midi_buf_free(graph->midi_empty);
@@ -573,9 +610,11 @@ GRAPH_NODE *graph_node_add(GRAPH *graph, uint64_t owner_tag,
     return node;
 }
 
-void graph_node_remove(GRAPH *graph, GRAPH_NODE *node) {
+void graph_node_remove(GRAPH *graph, GRAPH_NODE *node,
+                       GRAPH_RELEASE_FN release) {
     if (!graph || !node)
         return;
+    node->release = release;
     for (size_t p = 0; p < node->port_count; p++) {
         port_detach(node->ports[p]);
         port_retire(graph, node->ports[p]);
@@ -589,7 +628,7 @@ void graph_node_remove(GRAPH *graph, GRAPH_NODE *node) {
         graph->node_count--;
         break;
     }
-    free(node);
+    node_retire(graph, node);
     view_rebuild(graph);
     graph->generation++;
 }

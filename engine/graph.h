@@ -15,6 +15,8 @@ typedef struct _graph_port GRAPH_PORT;
 
 // true = wrote its outputs this cycle, false = the plan zeroes / empties them
 typedef bool (*GRAPH_PROCESS_FN)(void *user_data, NFRAMES_T nframes);
+// gets a removed node's user_data, see graph_node_remove
+typedef void (*GRAPH_RELEASE_FN)(void *user_data);
 
 // what a node is to the graph. CAPTURE and PLAYBACK are the backend's
 // endpoints: a capture node's outputs bring audio / MIDI in from outside the
@@ -82,8 +84,11 @@ GRAPH_NODE *graph_node_add(GRAPH *graph, uint64_t owner_tag,
                            uint64_t owner_uid, GraphNodeKind kind,
                            GRAPH_PROCESS_FN process, void *user_data);
 // its ports and their edges go with it. The plan running may call process
-// until a newer one is acked - stop the owner first, keep user_data valid
-void graph_node_remove(GRAPH *graph, GRAPH_NODE *node);
+// until a newer one is acked: release gets user_data on [main-thread] once
+// none does, in graph_plan_update or graph_free. Without a release, stop the
+// owner first and keep user_data valid
+void graph_node_remove(GRAPH *graph, GRAPH_NODE *node,
+                       GRAPH_RELEASE_FN release);
 // the node's processing latency, 0 for a new node. A change bumps the
 // generation
 void graph_node_latency_set(GRAPH *graph, GRAPH_NODE *node, uint32_t frames);

@@ -1,12 +1,16 @@
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 // my libraries
 #include "sequencer.h"
 #include "../types.h"
+#include "../util_funcs/ring_buffer.h"
 
 #define SEQ_NAME_MAX 32
 #define SEQ_STORE_START 8
+// launch / stop requests a track's queue holds
+#define SEQ_REQ_QUEUE 16
 #define SEQ_MIDI_CHANNELS 16
 // the Length param, bars of the clip's meter
 #define SEQ_CLIP_LENGTH_DEFAULT 4
@@ -39,6 +43,58 @@ enum seqClipParamId {
 // a beat of each is a whole number of ticks
 static const uint32_t meter_dens[SEQ_METER_DENS] = {2, 4, 8, 16};
 
+typedef enum {
+    SEQ_REQ_NONE = 0,
+    SEQ_REQ_LAUNCH,
+    SEQ_REQ_STOP,
+} SeqReqKind;
+
+typedef struct {
+    SeqReqKind kind;
+    uint32_t clip_uid; // LAUNCH
+} SEQ_REQ;
+
+// the notes that sound inside a clip, cut at its end, in the clip's order.
+// Shared by the clip and the plans listing it, never changed once published
+typedef struct {
+    unsigned int refs; // [main-thread] holders, freed at 0
+    uint32_t ticks;
+    size_t count;
+    SEQ_EVENT events[];
+} SEQ_COMPILED;
+
+typedef struct {
+    uint32_t uid;
+    SEQ_COMPILED *compiled;
+} SEQ_PLAN_CLIP;
+
+// what a track's process reads: the track's clips in order. Never changed
+// once published
+typedef struct _seq_plan SEQ_PLAN;
+struct _seq_plan {
+    unsigned int gen;
+    // [main-thread], once replaced: freed when the ack reaches free_at
+    unsigned int free_at;
+    SEQ_PLAN *retired_next;
+    size_t count;
+    SEQ_PLAN_CLIP clips[];
+};
+
+// a track's side its process reads, the node's user_data. The graph releases
+// it once no plan runs the node, so it outlives the track
+typedef struct {
+    // the newest plan and the gen the process last loaded
+    _Atomic(SEQ_PLAN *) plan;
+    atomic_uint ack;
+    // [main-thread] -> [audio-thread]
+    RING_BUFFER *reqs;
+    // [main-thread]
+    unsigned int plan_gen;
+    SEQ_PLAN *retired;
+    // [audio-thread] the newest request not acted on yet
+    SEQ_REQ queued;
+} SEQ_TRACK_RT;
+
 // what tracks and clips share, the first member of both - a handle is the
 // item's own address
 typedef struct _seq_item {
@@ -59,6 +115,9 @@ typedef struct _seq_track {
     int val[SEQ_TRACK_PARAM_COUNT];
     GRAPH_NODE *node;
     GRAPH_PORT *port;
+    SEQ_TRACK_RT *rt;
+    // a clip was compiled or removed since the last plan
+    bool plan_stale;
 } SEQ_TRACK;
 
 typedef struct _seq_clip {
@@ -74,6 +133,10 @@ typedef struct _seq_clip {
     uint32_t events_generation;
     // what seq_events_changed last saw
     uint32_t events_generation_polled;
+    // the newest compile, NULL before the first, and the events_generation
+    // it was made from
+    SEQ_COMPILED *compiled;
+    uint32_t compiled_from;
 } SEQ_CLIP;
 
 // one kind's items, NULL for an empty slot - a new item takes the first one.
@@ -304,17 +367,107 @@ static uint32_t clip_ticks(const SEQ_CLIP *clip) {
            clip_param(clip, SEQ_CLIP_PARAM_METER_NUM) * (SEQ_TICKS_WHOLE / den);
 }
 
-// the node has no process, so nothing on [audio-thread] reads the track
+static void compiled_release(SEQ_COMPILED *compiled) {
+    if (compiled && --compiled->refs == 0)
+        free(compiled);
+}
+
+static void track_plan_free(SEQ_PLAN *plan) {
+    if (!plan)
+        return;
+    for (size_t i = 0; i < plan->count; i++)
+        compiled_release(plan->clips[i].compiled);
+    free(plan);
+}
+
+// the clip's compiled notes in plan, NULL when the plan lacks the clip
+static const SEQ_COMPILED *track_plan_find(const SEQ_PLAN *plan,
+                                           uint32_t uid) {
+    for (size_t i = 0; plan && i < plan->count; i++)
+        if (plan->clips[i].uid == uid)
+            return plan->clips[i].compiled;
+    return NULL;
+}
+
+static SEQ_TRACK_RT *track_rt_new(void) {
+    SEQ_TRACK_RT *rt = (SEQ_TRACK_RT *)calloc(1, sizeof(SEQ_TRACK_RT));
+    if (!rt)
+        return NULL;
+    atomic_init(&rt->plan, NULL);
+    atomic_init(&rt->ack, 0U);
+    rt->reqs = ring_buffer_init(sizeof(SEQ_REQ), SEQ_REQ_QUEUE);
+    if (!rt->reqs) {
+        free(rt);
+        return NULL;
+    }
+    return rt;
+}
+
+// GRAPH_RELEASE_FN: no process runs with it any more
+static void track_rt_release(void *arg) {
+    SEQ_TRACK_RT *rt = (SEQ_TRACK_RT *)arg;
+    if (!rt)
+        return;
+    track_plan_free(atomic_load(&rt->plan));
+    while (rt->retired) {
+        SEQ_PLAN *next = rt->retired->retired_next;
+        track_plan_free(rt->retired);
+        rt->retired = next;
+    }
+    ring_buffer_clean(rt->reqs);
+    free(rt);
+}
+
+// free the plans the process can not be reading
+static void track_rt_reclaim(SEQ_TRACK_RT *rt) {
+    unsigned int ack = atomic_load(&rt->ack);
+    for (SEQ_PLAN **p = &rt->retired; *p;) {
+        SEQ_PLAN *plan = *p;
+        if (plan->free_at > ack) {
+            p = &plan->retired_next;
+            continue;
+        }
+        *p = plan->retired_next;
+        track_plan_free(plan);
+    }
+}
+
+// [audio-thread] GRAPH_PROCESS_FN
+static bool track_process_rt(void *arg, NFRAMES_T nframes) {
+    (void)nframes;
+    SEQ_TRACK_RT *rt = (SEQ_TRACK_RT *)arg;
+    // before the plan: a launch is pushed only once a plan has its clip
+    SEQ_REQ req;
+    while (ring_buffer_read(rt->reqs, &req, sizeof(req)) == 1)
+        rt->queued = req;
+    const SEQ_PLAN *plan = atomic_load(&rt->plan);
+    if (plan)
+        atomic_store(&rt->ack, plan->gen);
+    // the clip was removed since
+    if (rt->queued.kind == SEQ_REQ_LAUNCH &&
+        !track_plan_find(plan, rt->queued.clip_uid))
+        rt->queued.kind = SEQ_REQ_NONE;
+    return false;
+}
+
 static void track_free(SEQUENCER *seq, SEQ_TRACK *track) {
-    graph_node_remove(seq->graph, track->node);
+    if (track->node)
+        graph_node_remove(seq->graph, track->node, track_rt_release);
+    else
+        track_rt_release(track->rt);
     param_clean_param_container(track->item.params);
     free(track);
 }
 
 static void clip_free(SEQ_CLIP *clip) {
     param_clean_param_container(clip->item.params);
+    compiled_release(clip->compiled);
     free(clip->events);
     free(clip);
+}
+
+static SEQ_TRACK *clip_track(SEQUENCER *seq, const SEQ_CLIP *clip) {
+    return track_get(seq, store_find_uid(&seq->tracks, clip->item.parent_uid));
 }
 
 SEQUENCER *seq_init(GRAPH *graph, uint64_t track_tag) {
@@ -359,10 +512,11 @@ uint32_t seq_track_add(SEQUENCER *seq, uint32_t num) {
         return 0;
     item_init(&track->item, seq, &seq->tracks, 0, ++next_track_uid, num,
               "Track");
-    if (track_params_init(track) == 0)
+    track->rt = track_rt_new();
+    if (track->rt && track_params_init(track) == 0)
         track->node = graph_node_add(seq->graph, seq->track_tag,
-                                     track->item.uid, GRAPH_NODE_PLAIN, NULL,
-                                     NULL);
+                                     track->item.uid, GRAPH_NODE_PLAIN,
+                                     track_process_rt, track->rt);
     if (track->node)
         track->port = graph_port_create(seq->graph, track->node, PORT_TYPE_MIDI,
                                         PORT_FLOW_OUTPUT, SEQ_TRACK_PORT_NAME);
@@ -460,6 +614,7 @@ int seq_clip_remove(SEQUENCER *seq, int clip_id) {
     SEQ_CLIP *clip = clip_get(seq, clip_id);
     if (!clip)
         return -1;
+    clip_track(seq, clip)->plan_stale = true;
     store_take(&seq->clips, clip_id);
     clip_free(clip);
     seq->generation++;
@@ -798,4 +953,116 @@ bool seq_events_changed(SEQUENCER *seq, int clip_id) {
         return false;
     clip->events_generation_polled = clip->events_generation;
     return true;
+}
+
+// the notes that sound inside the clip as it is now. NULL on failure
+static SEQ_COMPILED *clip_compile(const SEQ_CLIP *clip) {
+    uint32_t ticks = clip_ticks(clip);
+    size_t count = events_first_at(clip->events, clip->event_count, ticks);
+    SEQ_COMPILED *compiled =
+        malloc(sizeof(SEQ_COMPILED) + sizeof(SEQ_EVENT) * count);
+    if (!compiled)
+        return NULL;
+    compiled->refs = 1;
+    compiled->ticks = ticks;
+    compiled->count = count;
+    for (size_t i = 0; i < count; i++) {
+        SEQ_EVENT ev = clip->events[i];
+        if (ev.length > ticks - ev.start)
+            ev.length = ticks - ev.start;
+        compiled->events[i] = ev;
+    }
+    return compiled;
+}
+
+static bool clip_stale(const SEQ_CLIP *clip) {
+    return !clip->compiled || clip->compiled_from != clip->events_generation ||
+           clip->compiled->ticks != clip_ticks(clip);
+}
+
+// a plan of the track's clips as last compiled replaces the old one. -1 when
+// a clip has no compile yet or on failure
+static int track_publish(SEQUENCER *seq, SEQ_TRACK *track) {
+    size_t count = 0;
+    for (unsigned int i = 0; i < seq->clips.count; i++) {
+        const SEQ_CLIP *clip = (SEQ_CLIP *)store_ordered(&seq->clips, i);
+        if (clip->item.parent_uid != track->item.uid)
+            continue;
+        if (!clip->compiled)
+            return -1;
+        count++;
+    }
+    SEQ_PLAN *plan = malloc(sizeof(SEQ_PLAN) + sizeof(SEQ_PLAN_CLIP) * count);
+    if (!plan)
+        return -1;
+    plan->count = 0;
+    for (unsigned int i = 0; i < seq->clips.count; i++) {
+        SEQ_CLIP *clip = (SEQ_CLIP *)store_ordered(&seq->clips, i);
+        if (clip->item.parent_uid != track->item.uid)
+            continue;
+        clip->compiled->refs++;
+        plan->clips[plan->count++] =
+            (SEQ_PLAN_CLIP){.uid = clip->item.uid, .compiled = clip->compiled};
+    }
+    SEQ_TRACK_RT *rt = track->rt;
+    plan->gen = ++rt->plan_gen;
+    plan->free_at = 0;
+    plan->retired_next = NULL;
+    SEQ_PLAN *old = atomic_exchange(&rt->plan, plan);
+    if (old) {
+        old->free_at = plan->gen;
+        old->retired_next = rt->retired;
+        rt->retired = old;
+    }
+    track->plan_stale = false;
+    return 0;
+}
+
+static int track_request(SEQ_TRACK *track, SeqReqKind kind, uint32_t uid) {
+    SEQ_REQ req = {.kind = kind, .clip_uid = uid};
+    return ring_buffer_write(track->rt->reqs, &req, sizeof(req)) == 1 ? 0 : -1;
+}
+
+int seq_update(SEQUENCER *seq) {
+    if (!seq)
+        return -1;
+    int ret = 0;
+    for (unsigned int i = 0; i < seq->clips.count; i++) {
+        SEQ_CLIP *clip = (SEQ_CLIP *)store_ordered(&seq->clips, i);
+        if (!clip_stale(clip))
+            continue;
+        SEQ_COMPILED *compiled = clip_compile(clip);
+        if (!compiled) {
+            ret = -1;
+            continue;
+        }
+        compiled_release(clip->compiled);
+        clip->compiled = compiled;
+        clip->compiled_from = clip->events_generation;
+        clip_track(seq, clip)->plan_stale = true;
+    }
+    for (unsigned int i = 0; i < seq->tracks.count; i++) {
+        SEQ_TRACK *track = (SEQ_TRACK *)store_ordered(&seq->tracks, i);
+        track_rt_reclaim(track->rt);
+        if (track->plan_stale && track_publish(seq, track) != 0)
+            ret = -1;
+    }
+    return ret;
+}
+
+int seq_clip_launch(SEQUENCER *seq, int clip_id) {
+    SEQ_CLIP *clip = clip_get(seq, clip_id);
+    if (!clip)
+        return -1;
+    SEQ_TRACK *track = clip_track(seq, clip);
+    seq_update(seq);
+    // [main-thread] publishes the plans
+    if (!track_plan_find(atomic_load(&track->rt->plan), clip->item.uid))
+        return -1;
+    return track_request(track, SEQ_REQ_LAUNCH, clip->item.uid);
+}
+
+int seq_track_stop(SEQUENCER *seq, int track_id) {
+    SEQ_TRACK *track = track_get(seq, track_id);
+    return track ? track_request(track, SEQ_REQ_STOP, 0) : -1;
 }

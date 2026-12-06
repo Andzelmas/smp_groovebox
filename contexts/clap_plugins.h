@@ -125,7 +125,7 @@ void *clap_plug_plugin_list_item_by_id(CLAP_PLUG_INFO *plug_data,
 // returns 0.
 uint32_t clap_plug_load_and_activate(void* plugin_item);
 
-// return the plugin user_data
+// the idx-th loaded plugin in load order, NULL past the last
 void *clap_plug_plugin_return(CLAP_PLUG_INFO *plug_data, unsigned int idx);
 
 // return the plugin display name from user_data.

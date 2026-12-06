@@ -98,7 +98,7 @@ int plug_read_ui_to_rt_messages(PLUG_INFO *plug_data);
 // > 0, matching plug_plugin_uid); on failure returns 0.
 uint32_t plug_load_and_activate(void *plugin_item);
 
-// return user_data for a single plugin
+// the idx-th loaded plugin in load order, NULL past the last
 void *plug_plugin_return(PLUG_INFO *plug_data, unsigned int idx);
 
 // return the plugin display name from user_data.

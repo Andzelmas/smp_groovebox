@@ -8,7 +8,8 @@
 // structs that never move while they live: a new one takes the slot a removed
 // one left, yet comes last in the kind's order. A clip belongs to the track
 // whose uid it holds. uids are unique program-wide and never reused. Knows no
-// backend. Every function here is [main-thread]
+// backend. Every function here is [main-thread]; a track node's process reads
+// only what seq_update hands it
 
 typedef struct _sequencer SEQUENCER;
 
@@ -95,12 +96,21 @@ void seq_clean(SEQUENCER *seq);
 // was a track or a clip added or removed since the last call. Check-and-clear
 bool seq_changed(SEQUENCER *seq);
 
+// compiles the clips whose events or length changed and hands each track's
+// process its clips as they are now; frees what no process reads any more.
+// Call regularly. -1 when an allocation failed - what was handed over stays,
+// the next call retries
+int seq_update(SEQUENCER *seq);
+
 // a new track at the end, "Track_N" for N = num, or the lowest N no track has
 // when num is 0 or taken, with its node and a MIDI out. Its params: Channel,
 // Mute, Quant. Returns its uid, 0 on failure
 uint32_t seq_track_add(SEQUENCER *seq, uint32_t num);
 // the track, its clips and its node with the node's edges. -1 on error
 int seq_track_remove(SEQUENCER *seq, int track_id);
+// queues a stop for the track's process; it replaces a launch or stop the
+// process has not acted on. -1 on error or a full queue
+int seq_track_stop(SEQUENCER *seq, int track_id);
 // the tracks in the order they were added: how many, and the track_id of the
 // idx-th (-1 past the end)
 unsigned int seq_track_count(SEQUENCER *seq);
@@ -127,6 +137,10 @@ bool seq_track_resolve(void *handle, SEQUENCER **out_seq, int *out_track_id);
 uint32_t seq_clip_add(SEQUENCER *seq, int track_id, uint32_t num);
 // -1 on error
 int seq_clip_remove(SEQUENCER *seq, int clip_id);
+// queues the clip's launch for its track's process, as seq_track_stop. Runs
+// seq_update first, so the process has the clip. -1 also when it could not
+// be handed over
+int seq_clip_launch(SEQUENCER *seq, int clip_id);
 // the track's clips in order, as seq_track_count / seq_track_at
 unsigned int seq_clip_count(SEQUENCER *seq, int track_id);
 int seq_clip_at(SEQUENCER *seq, int track_id, unsigned int idx);
