@@ -2,6 +2,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "../engine/graph.h"
+#include "../engine/transport.h"
 #include "params.h"
 
 // The sequencer's tracks and their clips. Each kind is a flat store of
@@ -9,7 +10,9 @@
 // one left, yet comes last in the kind's order. A clip belongs to the track
 // whose uid it holds. uids are unique program-wide and never reused. Knows no
 // backend. Every function here is [main-thread]; a track node's process reads
-// only what seq_update hands it
+// only what seq_update hands it, the track's params and the transport.
+// A track plays one clip at a time, looping from its anchor beat while the
+// transport rolls, as note on / off on the track's channel
 
 typedef struct _sequencer SEQUENCER;
 
@@ -87,9 +90,13 @@ typedef struct {
 #define SEQ_CLIP_PLAYING (1u << 0)
 #define SEQ_CLIP_QUEUED (1u << 1)
 
-// a track's node goes on graph, owned by (track_tag, the track's uid). NULL
-// on failure
-SEQUENCER *seq_init(GRAPH *graph, uint64_t track_tag);
+// a track's node goes on graph, owned by (track_tag, the track's uid), and
+// follows transport. NULL on failure
+SEQUENCER *seq_init(GRAPH *graph, TRANSPORT *transport, uint64_t track_tag);
+// before the process halts (quit): every track's sounding notes end at once,
+// past what its edges' delays hold; then the tracks send nothing more. Waits
+// until a cycle pushed them, at most a second
+void seq_halt(SEQUENCER *seq);
 // every track goes, with its clips and node
 void seq_clean(SEQUENCER *seq);
 
@@ -106,10 +113,13 @@ int seq_update(SEQUENCER *seq);
 // when num is 0 or taken, with its node and a MIDI out. Its params: Channel,
 // Mute, Quant. Returns its uid, 0 on failure
 uint32_t seq_track_add(SEQUENCER *seq, uint32_t num);
-// the track, its clips and its node with the node's edges. -1 on error
+// the track, its clips and its node with the node's edges. Its sounding notes
+// end first, as seq_halt's - no wait when nothing plays or is queued. -1 on
+// error
 int seq_track_remove(SEQUENCER *seq, int track_id);
 // queues a stop for the track's process; it replaces a launch or stop the
-// process has not acted on. -1 on error or a full queue
+// process has not acted on. Once the transport rolls, it ends the clip at the
+// next boundary of the track's Quant. -1 on error or a full queue
 int seq_track_stop(SEQUENCER *seq, int track_id);
 // the tracks in the order they were added: how many, and the track_id of the
 // idx-th (-1 past the end)
@@ -137,9 +147,9 @@ bool seq_track_resolve(void *handle, SEQUENCER **out_seq, int *out_track_id);
 uint32_t seq_clip_add(SEQUENCER *seq, int track_id, uint32_t num);
 // -1 on error
 int seq_clip_remove(SEQUENCER *seq, int clip_id);
-// queues the clip's launch for its track's process, as seq_track_stop. Runs
-// seq_update first, so the process has the clip. -1 also when it could not
-// be handed over
+// queues the clip's launch for its track's process, as seq_track_stop: the
+// boundary becomes the clip's anchor, its tick 0. Runs seq_update first, so
+// the process has the clip. -1 also when it could not be handed over
 int seq_clip_launch(SEQUENCER *seq, int clip_id);
 // the track's clips in order, as seq_track_count / seq_track_at
 unsigned int seq_clip_count(SEQUENCER *seq, int track_id);

@@ -1,7 +1,9 @@
+#include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 // my libraries
 #include "sequencer.h"
 #include "../types.h"
@@ -11,6 +13,8 @@
 #define SEQ_STORE_START 8
 // launch / stop requests a track's queue holds
 #define SEQ_REQ_QUEUE 16
+// how long a halt waits for the processes
+#define SEQ_HALT_WAIT_MS 1000
 #define SEQ_MIDI_CHANNELS 16
 // the Length param, bars of the clip's meter
 #define SEQ_CLIP_LENGTH_DEFAULT 4
@@ -80,20 +84,59 @@ struct _seq_plan {
     SEQ_PLAN_CLIP clips[];
 };
 
+// a sounding note, by its pitch. Ticks count from the track's anchor
+typedef struct {
+    bool on;
+    uint8_t channel;
+    // its event in the playing clip
+    uint32_t id;
+    uint32_t start;
+    int64_t from;
+    int64_t off;
+} SEQ_NOTE;
+
 // a track's side its process reads, the node's user_data. The graph releases
-// it once no plan runs the node, so it outlives the track
+// it once no plan runs the node, so it outlives the track - the params too
 typedef struct {
     // the newest plan and the gen the process last loaded
     _Atomic(SEQ_PLAN *) plan;
     atomic_uint ack;
     // [main-thread] -> [audio-thread]
     RING_BUFFER *reqs;
+    // set before the node runs, never changed. params: the track's
+    TRANSPORT *transport;
+    GRAPH_PORT *port;
+    PRM_CONTAIN *params;
+    // val_ids by seqTrackParamId
+    int val[SEQ_TRACK_PARAM_COUNT];
+    // [main-thread] -> [audio-thread]: end the notes, send nothing more;
+    // [audio-thread] -> [main-thread]: done
+    atomic_bool halt;
+    atomic_bool halted;
+    // [audio-thread] -> [main-thread]: reqs_taken as of the last cycle that
+    // ended with nothing playing, queued or sounding
+    atomic_uint idle_at;
     // [main-thread]
     unsigned int plan_gen;
     SEQ_PLAN *retired;
-    // [audio-thread] the newest request not acted on yet
+    unsigned int reqs_sent;
+    // [audio-thread] the newest request not acted on yet; how many were read
     SEQ_REQ queued;
+    unsigned int reqs_taken;
+    // the playing clip, 0 = none, and the beat of its tick 0
+    uint32_t clip_uid;
+    double anchor;
+    // the plan the sounding notes were last checked against
+    unsigned int plan_seen;
+    // the last cycle: rolled, its grid_to and beat_type
+    bool rolling;
+    double grid_to;
+    double beat_type;
+    SEQ_NOTE notes[SEQ_NOTE_MAX + 1];
+    unsigned int sounding;
 } SEQ_TRACK_RT;
+
+static bool track_process_rt(void *arg, NFRAMES_T nframes);
 
 // what tracks and clips share, the first member of both - a handle is the
 // item's own address
@@ -111,13 +154,12 @@ typedef struct _seq_item {
 
 typedef struct _seq_track {
     SEQ_ITEM item;
-    // val_ids by seqTrackParamId
-    int val[SEQ_TRACK_PARAM_COUNT];
     GRAPH_NODE *node;
-    GRAPH_PORT *port;
     SEQ_TRACK_RT *rt;
     // a clip was compiled or removed since the last plan
     bool plan_stale;
+    // a halt waits for its process
+    bool halting;
 } SEQ_TRACK;
 
 typedef struct _seq_clip {
@@ -151,6 +193,7 @@ typedef struct _seq_store {
 
 struct _sequencer {
     GRAPH *graph;
+    TRANSPORT *transport;
     uint64_t track_tag;
     SEQ_STORE tracks;
     SEQ_STORE clips;
@@ -276,16 +319,16 @@ static SEQ_CLIP *clip_get(SEQUENCER *seq, int clip_id) {
 static unsigned int track_val_to_string(const void *user_data, int val_id,
                                         PARAM_T value, char *ret_string,
                                         uint32_t string_len) {
-    const SEQ_TRACK *track = (const SEQ_TRACK *)user_data;
-    if (!track || !ret_string || string_len == 0)
+    const SEQ_TRACK_RT *rt = (const SEQ_TRACK_RT *)user_data;
+    if (!rt || !ret_string || string_len == 0)
         return 0;
     static const char *const mute_names[] = {"Off", "On"};
     static const char *const quant_names[] = {"Bar", "Beat", "Off"};
     int written = 0;
-    if (val_id == track->val[SEQ_TRACK_PARAM_MUTE] && value >= 0 && value <= 1)
+    if (val_id == rt->val[SEQ_TRACK_PARAM_MUTE] && value >= 0 && value <= 1)
         written =
             snprintf(ret_string, string_len, "%s", mute_names[(int)value]);
-    else if (val_id == track->val[SEQ_TRACK_PARAM_QUANT] &&
+    else if (val_id == rt->val[SEQ_TRACK_PARAM_QUANT] &&
              value >= SEQ_QUANT_BAR && value <= SEQ_QUANT_OFF)
         written =
             snprintf(ret_string, string_len, "%s", quant_names[(int)value]);
@@ -294,24 +337,27 @@ static unsigned int track_val_to_string(const void *user_data, int val_id,
     return written > 0 ? 1 : 0;
 }
 
+// into the rt side, which frees them
 static int track_params_init(SEQ_TRACK *track) {
-    PRM_CONT_USER_DATA user_data = {.user_data = track,
+    SEQ_TRACK_RT *rt = track->rt;
+    PRM_CONT_USER_DATA user_data = {.user_data = rt,
                                     .val_to_string = track_val_to_string};
     PRM_CONTAIN *params = params_init_param_container(&user_data);
+    rt->params = params;
     track->item.params = params;
     if (!params)
         return -1;
-    track->val[SEQ_TRACK_PARAM_CHANNEL] =
+    rt->val[SEQ_TRACK_PARAM_CHANNEL] =
         param_add_param(params, "Channel", "channel", 1, 1, SEQ_MIDI_CHANNELS,
                         1, 0, SEQ_TRACK_PARAM_CHANNEL, 0, 0, NULL);
-    track->val[SEQ_TRACK_PARAM_MUTE] =
+    rt->val[SEQ_TRACK_PARAM_MUTE] =
         param_add_param(params, "Mute", "mute", 0, 0, 1, 1, 0,
                         SEQ_TRACK_PARAM_MUTE, PARAM_FLAG_ENUM, 0, NULL);
-    track->val[SEQ_TRACK_PARAM_QUANT] = param_add_param(
+    rt->val[SEQ_TRACK_PARAM_QUANT] = param_add_param(
         params, "Quant", "quant", SEQ_QUANT_BAR, SEQ_QUANT_BAR, SEQ_QUANT_OFF,
         1, 0, SEQ_TRACK_PARAM_QUANT, PARAM_FLAG_ENUM, 0, NULL);
     for (int i = SEQ_TRACK_PARAM_NONE + 1; i < SEQ_TRACK_PARAM_COUNT; i++)
-        if (track->val[i] < 0)
+        if (rt->val[i] < 0)
             return -1;
     return 0;
 }
@@ -389,12 +435,16 @@ static const SEQ_COMPILED *track_plan_find(const SEQ_PLAN *plan,
     return NULL;
 }
 
-static SEQ_TRACK_RT *track_rt_new(void) {
+static SEQ_TRACK_RT *track_rt_new(TRANSPORT *transport) {
     SEQ_TRACK_RT *rt = (SEQ_TRACK_RT *)calloc(1, sizeof(SEQ_TRACK_RT));
     if (!rt)
         return NULL;
     atomic_init(&rt->plan, NULL);
     atomic_init(&rt->ack, 0U);
+    atomic_init(&rt->halt, false);
+    atomic_init(&rt->halted, false);
+    atomic_init(&rt->idle_at, 0U);
+    rt->transport = transport;
     rt->reqs = ring_buffer_init(sizeof(SEQ_REQ), SEQ_REQ_QUEUE);
     if (!rt->reqs) {
         free(rt);
@@ -415,6 +465,7 @@ static void track_rt_release(void *arg) {
         rt->retired = next;
     }
     ring_buffer_clean(rt->reqs);
+    param_clean_param_container(rt->params);
     free(rt);
 }
 
@@ -432,30 +483,11 @@ static void track_rt_reclaim(SEQ_TRACK_RT *rt) {
     }
 }
 
-// [audio-thread] GRAPH_PROCESS_FN
-static bool track_process_rt(void *arg, NFRAMES_T nframes) {
-    (void)nframes;
-    SEQ_TRACK_RT *rt = (SEQ_TRACK_RT *)arg;
-    // before the plan: a launch is pushed only once a plan has its clip
-    SEQ_REQ req;
-    while (ring_buffer_read(rt->reqs, &req, sizeof(req)) == 1)
-        rt->queued = req;
-    const SEQ_PLAN *plan = atomic_load(&rt->plan);
-    if (plan)
-        atomic_store(&rt->ack, plan->gen);
-    // the clip was removed since
-    if (rt->queued.kind == SEQ_REQ_LAUNCH &&
-        !track_plan_find(plan, rt->queued.clip_uid))
-        rt->queued.kind = SEQ_REQ_NONE;
-    return false;
-}
-
 static void track_free(SEQUENCER *seq, SEQ_TRACK *track) {
     if (track->node)
         graph_node_remove(seq->graph, track->node, track_rt_release);
     else
         track_rt_release(track->rt);
-    param_clean_param_container(track->item.params);
     free(track);
 }
 
@@ -470,13 +502,14 @@ static SEQ_TRACK *clip_track(SEQUENCER *seq, const SEQ_CLIP *clip) {
     return track_get(seq, store_find_uid(&seq->tracks, clip->item.parent_uid));
 }
 
-SEQUENCER *seq_init(GRAPH *graph, uint64_t track_tag) {
-    if (!graph || track_tag == 0)
+SEQUENCER *seq_init(GRAPH *graph, TRANSPORT *transport, uint64_t track_tag) {
+    if (!graph || !transport || track_tag == 0)
         return NULL;
     SEQUENCER *seq = (SEQUENCER *)calloc(1, sizeof(SEQUENCER));
     if (!seq)
         return NULL;
     seq->graph = graph;
+    seq->transport = transport;
     seq->track_tag = track_tag;
     return seq;
 }
@@ -504,6 +537,47 @@ bool seq_changed(SEQUENCER *seq) {
     return true;
 }
 
+// asks the track's process to end its notes and send nothing more. Whether to
+// wait for it: not once it acked, nor when it read every request and since
+// ended a cycle idle - with no request it stays so
+static bool track_halt(SEQ_TRACK *track) {
+    SEQ_TRACK_RT *rt = track->rt;
+    atomic_store(&rt->halt, true);
+    return !atomic_load(&rt->halted) &&
+           atomic_load(&rt->idle_at) != rt->reqs_sent;
+}
+
+static SEQ_TRACK *halt_track(SEQUENCER *seq, SEQ_TRACK *only, unsigned int i) {
+    return only ? only : (SEQ_TRACK *)store_ordered(&seq->tracks, i);
+}
+
+// only, or every track for NULL. The graph may not run any more - never waits
+// for good
+static void tracks_halt(SEQUENCER *seq, SEQ_TRACK *only) {
+    unsigned int count = only ? 1 : seq->tracks.count;
+    bool wait = false;
+    for (unsigned int i = 0; i < count; i++) {
+        SEQ_TRACK *track = halt_track(seq, only, i);
+        track->halting = track_halt(track);
+        wait = wait || track->halting;
+    }
+    const struct timespec ms = {.tv_sec = 0, .tv_nsec = 1000000};
+    for (int t = 0; wait && t < SEQ_HALT_WAIT_MS; t++) {
+        nanosleep(&ms, NULL);
+        wait = false;
+        for (unsigned int i = 0; i < count; i++) {
+            SEQ_TRACK *track = halt_track(seq, only, i);
+            if (track->halting && !atomic_load(&track->rt->halted))
+                wait = true;
+        }
+    }
+}
+
+void seq_halt(SEQUENCER *seq) {
+    if (seq)
+        tracks_halt(seq, NULL);
+}
+
 uint32_t seq_track_add(SEQUENCER *seq, uint32_t num) {
     if (!seq)
         return 0;
@@ -512,15 +586,17 @@ uint32_t seq_track_add(SEQUENCER *seq, uint32_t num) {
         return 0;
     item_init(&track->item, seq, &seq->tracks, 0, ++next_track_uid, num,
               "Track");
-    track->rt = track_rt_new();
+    track->rt = track_rt_new(seq->transport);
     if (track->rt && track_params_init(track) == 0)
         track->node = graph_node_add(seq->graph, seq->track_tag,
                                      track->item.uid, GRAPH_NODE_PLAIN,
                                      track_process_rt, track->rt);
+    // no plan runs the node yet
     if (track->node)
-        track->port = graph_port_create(seq->graph, track->node, PORT_TYPE_MIDI,
-                                        PORT_FLOW_OUTPUT, SEQ_TRACK_PORT_NAME);
-    if (track->port)
+        track->rt->port =
+            graph_port_create(seq->graph, track->node, PORT_TYPE_MIDI,
+                              PORT_FLOW_OUTPUT, SEQ_TRACK_PORT_NAME);
+    if (track->node && track->rt->port)
         track->item.self_id = store_push(&seq->tracks, &track->item);
     if (track->item.self_id < 0) {
         track_free(seq, track);
@@ -534,6 +610,8 @@ int seq_track_remove(SEQUENCER *seq, int track_id) {
     SEQ_TRACK *track = track_get(seq, track_id);
     if (!track)
         return -1;
+    // while its edges still reach the instruments
+    tracks_halt(seq, track);
     for (unsigned int i = 0; i < seq->clips.slots; i++) {
         SEQ_ITEM *clip = seq->clips.items[i];
         if (clip && clip->parent_uid == track->item.uid)
@@ -980,6 +1058,262 @@ static bool clip_stale(const SEQ_CLIP *clip) {
            clip->compiled->ticks != clip_ticks(clip);
 }
 
+// [audio-thread] from here to track_process_rt
+
+// one cycle of a track: where, into what, on which channel
+typedef struct {
+    const TRANSPORT_POS *pos;
+    MIDI_BUF *out;
+    // ticks per transport beat
+    double tick_rate;
+    uint8_t channel;
+} SEQ_CYCLE;
+
+static double tick_beat(const SEQ_TRACK_RT *rt, const SEQ_CYCLE *c,
+                        int64_t tick) {
+    return rt->anchor + (double)tick / c->tick_rate;
+}
+
+// the first tick whose beat is after beat, decided by the beats as the grid
+// range is - the estimate may round either way
+static int64_t tick_after(const SEQ_TRACK_RT *rt, const SEQ_CYCLE *c,
+                          double beat) {
+    int64_t tick = (int64_t)floor((beat - rt->anchor) * c->tick_rate) + 1;
+    while (tick_beat(rt, c, tick - 1) > beat)
+        tick--;
+    while (tick_beat(rt, c, tick) <= beat)
+        tick++;
+    return tick;
+}
+
+static NFRAMES_T tick_offset(const SEQ_TRACK_RT *rt, const SEQ_CYCLE *c,
+                             int64_t tick) {
+    return transport_offset_at(c->pos, tick_beat(rt, c, tick));
+}
+
+// false when out is full: it still sounds, a later call tries again
+static bool note_off_rt(SEQ_TRACK_RT *rt, MIDI_BUF *out, int pitch,
+                        NFRAMES_T offset) {
+    SEQ_NOTE *note = &rt->notes[pitch];
+    uint8_t msg[3] = {(uint8_t)(MIDI_NOTE_OFF | note->channel), (uint8_t)pitch,
+                      MIDI_RELEASE_VELOCITY_DEFAULT};
+    if (!midi_buf_push(out, offset, msg, 3))
+        return false;
+    note->on = false;
+    rt->sounding--;
+    return true;
+}
+
+// false when some still sound
+static bool notes_end_rt(SEQ_TRACK_RT *rt, MIDI_BUF *out, NFRAMES_T offset) {
+    for (int p = 0; rt->sounding > 0 && p <= SEQ_NOTE_MAX; p++)
+        if (rt->notes[p].on && !note_off_rt(rt, out, p, offset))
+            return false;
+    return true;
+}
+
+// the notes that end by tick, in order
+static void notes_off_until_rt(SEQ_TRACK_RT *rt, const SEQ_CYCLE *c,
+                               int64_t tick) {
+    while (rt->sounding > 0) {
+        int first = -1;
+        for (int p = 0; p <= SEQ_NOTE_MAX; p++) {
+            const SEQ_NOTE *note = &rt->notes[p];
+            if (note->on && note->off <= tick &&
+                (first < 0 || note->off < rt->notes[first].off))
+                first = p;
+        }
+        if (first < 0 ||
+            !note_off_rt(rt, c->out, first,
+                         tick_offset(rt, c, rt->notes[first].off)))
+            return;
+    }
+}
+
+static void note_on_rt(SEQ_TRACK_RT *rt, const SEQ_CYCLE *c,
+                       const SEQ_EVENT *ev, int64_t tick) {
+    NFRAMES_T offset = tick_offset(rt, c, tick);
+    SEQ_NOTE *note = &rt->notes[ev->number];
+    // a pitch sounds once
+    if (note->on && !note_off_rt(rt, c->out, ev->number, offset))
+        return;
+    uint8_t msg[3] = {(uint8_t)(MIDI_NOTE_ON | c->channel),
+                      (uint8_t)ev->number, (uint8_t)ev->value};
+    if (!midi_buf_push(c->out, offset, msg, 3))
+        return;
+    *note = (SEQ_NOTE){.on = true,
+                       .channel = c->channel,
+                       .id = ev->id,
+                       .start = ev->start,
+                       .from = tick,
+                       .off = tick + ev->length};
+    rt->sounding++;
+}
+
+static int64_t div_floor(int64_t a, int64_t b) {
+    int64_t q = a / b;
+    return (a % b != 0 && a < 0) ? q - 1 : q;
+}
+
+// the clip's notes at ticks first..last, looping, and the note-offs due by
+// last
+static void clip_play_rt(SEQ_TRACK_RT *rt, const SEQ_CYCLE *c,
+                         const SEQ_COMPILED *clip, int64_t first,
+                         int64_t last) {
+    int64_t ticks = clip->ticks;
+    for (int64_t at = first; at <= last;) {
+        int64_t base = div_floor(at, ticks) * ticks;
+        for (size_t i = events_first_at(clip->events, clip->count,
+                                        (uint32_t)(at - base));
+             i < clip->count && base + clip->events[i].start <= last; i++) {
+            int64_t tick = base + clip->events[i].start;
+            notes_off_until_rt(rt, c, tick);
+            note_on_rt(rt, c, &clip->events[i], tick);
+        }
+        at = base + ticks;
+    }
+    notes_off_until_rt(rt, c, last);
+}
+
+// a sounding note's event in clip, NULL once removed, moved or re-pitched
+static const SEQ_EVENT *note_event(const SEQ_COMPILED *clip, int pitch,
+                                   const SEQ_NOTE *note) {
+    for (size_t i = events_first_at(clip->events, clip->count, note->start);
+         i < clip->count && clip->events[i].start == note->start; i++)
+        if (clip->events[i].id == note->id)
+            return clip->events[i].number == pitch ? &clip->events[i] : NULL;
+    return NULL;
+}
+
+// a new plan: a sounding note ends where its event now does, now if it left
+// clip (NULL: the clip is gone)
+static void notes_check_rt(SEQ_TRACK_RT *rt, const SEQ_COMPILED *clip,
+                           MIDI_BUF *out) {
+    for (int p = 0; rt->sounding > 0 && p <= SEQ_NOTE_MAX; p++) {
+        SEQ_NOTE *note = &rt->notes[p];
+        if (!note->on)
+            continue;
+        const SEQ_EVENT *ev = clip ? note_event(clip, p, note) : NULL;
+        if (ev)
+            note->off = note->from + ev->length;
+        else
+            note_off_rt(rt, out, p, 0);
+    }
+}
+
+// the first origin + i * step after from, i whole - the estimate may round
+// either way
+static double line_after(double origin, double step, double from) {
+    double i = floor((from - origin) / step) + 1;
+    while (origin + (i - 1) * step > from)
+        i--;
+    while (origin + i * step <= from)
+        i++;
+    return origin + i * step;
+}
+
+// the first boundary of quant in the cycle's grid range, false for none. Bar
+// lines are the transport's, a beat line every beat from one
+static bool boundary_rt(const TRANSPORT_POS *pos, int quant, double *out) {
+    double from = pos->grid_from;
+    if (quant == SEQ_QUANT_OFF)
+        // the cycle's first frame, unless a followed beat starts behind
+        *out = pos->music.beat > from ? pos->music.beat
+                                      : nextafter(from, INFINITY);
+    else
+        *out = line_after(pos->meter_beat,
+                          quant == SEQ_QUANT_BAR ? pos->music.bpb : 1, from);
+    return *out <= pos->grid_to;
+}
+
+static void track_cycle_rt(SEQ_TRACK_RT *rt, const SEQ_PLAN *plan,
+                           MIDI_BUF *out) {
+    PRM_CONTAIN *params = rt->params;
+    param_msgs_process(params, 1);
+    int channel = (int)param_get_value(
+                      params, rt->val[SEQ_TRACK_PARAM_CHANNEL], 1) - 1;
+    bool mute =
+        param_get_value(params, rt->val[SEQ_TRACK_PARAM_MUTE], 1) != 0;
+    int quant = (int)param_get_value(params, rt->val[SEQ_TRACK_PARAM_QUANT], 1);
+    const TRANSPORT_POS *pos = transport_get_rt(rt->transport);
+    SEQ_CYCLE c = {.pos = pos,
+                   .out = out,
+                   .tick_rate = SEQ_TICKS_WHOLE / pos->music.beat_type,
+                   .channel = (uint8_t)channel};
+
+    // the clip was removed since
+    if (rt->queued.kind == SEQ_REQ_LAUNCH &&
+        !track_plan_find(plan, rt->queued.clip_uid))
+        rt->queued.kind = SEQ_REQ_NONE;
+    const SEQ_COMPILED *clip = track_plan_find(plan, rt->clip_uid);
+    if (!clip)
+        rt->clip_uid = 0;
+    if (rt->queued.kind == SEQ_REQ_STOP && rt->clip_uid == 0)
+        rt->queued.kind = SEQ_REQ_NONE;
+    if (plan && plan->gen != rt->plan_seen) {
+        notes_check_rt(rt, clip, out);
+        rt->plan_seen = plan->gen;
+    }
+
+    // the grid ranges of a run join, a gap is a locate. A new beat_type maps
+    // beats to other ticks
+    bool jumped = pos->rolling && rt->rolling &&
+                  (pos->grid_from != rt->grid_to ||
+                   pos->music.beat_type != rt->beat_type);
+    if (!pos->rolling || jumped || mute)
+        notes_end_rt(rt, out, 0);
+    rt->rolling = pos->rolling;
+    rt->grid_to = pos->grid_to;
+    rt->beat_type = pos->music.beat_type;
+    if (!pos->rolling)
+        return;
+    int64_t first = tick_after(rt, &c, pos->grid_from);
+    double at = 0;
+    if (rt->queued.kind != SEQ_REQ_NONE && boundary_rt(pos, quant, &at)) {
+        // up to the boundary, the next clip's from it
+        if (clip && !mute)
+            clip_play_rt(rt, &c, clip, first,
+                         tick_after(rt, &c, nextafter(at, -INFINITY)) - 1);
+        notes_end_rt(rt, out, transport_offset_at(pos, at));
+        rt->clip_uid =
+            rt->queued.kind == SEQ_REQ_LAUNCH ? rt->queued.clip_uid : 0;
+        rt->queued.kind = SEQ_REQ_NONE;
+        rt->anchor = at;
+        clip = track_plan_find(plan, rt->clip_uid);
+        first = 0;
+    }
+    if (clip && !mute)
+        clip_play_rt(rt, &c, clip, first, tick_after(rt, &c, pos->grid_to) - 1);
+}
+
+// GRAPH_PROCESS_FN
+static bool track_process_rt(void *arg, NFRAMES_T nframes) {
+    (void)nframes;
+    SEQ_TRACK_RT *rt = (SEQ_TRACK_RT *)arg;
+    // before the plan: a launch is pushed only once a plan has its clip
+    SEQ_REQ req;
+    while (ring_buffer_read(rt->reqs, &req, sizeof(req)) == 1) {
+        rt->queued = req;
+        rt->reqs_taken++;
+    }
+    const SEQ_PLAN *plan = atomic_load(&rt->plan);
+    if (plan)
+        atomic_store(&rt->ack, plan->gen);
+    MIDI_BUF *out = graph_port_midi_rt(rt->port);
+    if (atomic_load(&rt->halt)) {
+        // the edges' delays would hold the note-offs past the node's removal
+        graph_port_midi_flush_rt(rt->port);
+        if (notes_end_rt(rt, out, 0))
+            atomic_store(&rt->halted, true);
+        return true;
+    }
+    track_cycle_rt(rt, plan, out);
+    if (rt->clip_uid == 0 && rt->queued.kind == SEQ_REQ_NONE &&
+        rt->sounding == 0)
+        atomic_store(&rt->idle_at, rt->reqs_taken);
+    return true;
+}
+
 // a plan of the track's clips as last compiled replaces the old one. -1 when
 // a clip has no compile yet or on failure
 static int track_publish(SEQUENCER *seq, SEQ_TRACK *track) {
@@ -1020,7 +1354,10 @@ static int track_publish(SEQUENCER *seq, SEQ_TRACK *track) {
 
 static int track_request(SEQ_TRACK *track, SeqReqKind kind, uint32_t uid) {
     SEQ_REQ req = {.kind = kind, .clip_uid = uid};
-    return ring_buffer_write(track->rt->reqs, &req, sizeof(req)) == 1 ? 0 : -1;
+    if (ring_buffer_write(track->rt->reqs, &req, sizeof(req)) != 1)
+        return -1;
+    track->rt->reqs_sent++;
+    return 0;
 }
 
 int seq_update(SEQUENCER *seq) {
@@ -1043,6 +1380,7 @@ int seq_update(SEQUENCER *seq) {
     }
     for (unsigned int i = 0; i < seq->tracks.count; i++) {
         SEQ_TRACK *track = (SEQ_TRACK *)store_ordered(&seq->tracks, i);
+        param_msgs_process(track->item.params, 0);
         track_rt_reclaim(track->rt);
         if (track->plan_stale && track_publish(seq, track) != 0)
             ret = -1;

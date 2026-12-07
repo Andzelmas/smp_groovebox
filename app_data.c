@@ -2830,7 +2830,8 @@ DataObject app_init(void) {
         clean_memory(app_data);
         return invalid;
     }
-    app_data->seq = seq_init(app_data->graph, DATA_NS_SEQ_TRACK);
+    app_data->seq =
+        seq_init(app_data->graph, app_data->transport, DATA_NS_SEQ_TRACK);
     if (!app_data->seq) {
         clean_memory(app_data);
         return invalid;
@@ -3281,9 +3282,10 @@ void app_stop_and_clean(void *root_user_data) {
     if (!root_user_data)
         return;
     APP_INFO *app_data = (APP_INFO *)root_user_data;
-    // the clock's slave hears Stop while the graph still runs - the cycle
-    // that pushes it ends before the stop's cycle starts
+    // the clock's slave hears Stop and the tracks' notes end while the graph
+    // still runs - the cycle that pushes them ends before the stop's starts
     midi_clock_halt(app_data->midi_clock);
+    seq_halt(app_data->seq);
     context_sub_wait_for_stop(app_data->control_data, root_user_data);
 
     clean_memory(app_data);

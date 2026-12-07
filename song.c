@@ -776,6 +776,8 @@ static void song_clear(const SONG *song) {
         if (smp_stop_and_remove_sample(smp) != 0)
             i++;
     }
+    // every track's notes end in one cycle, not a cycle per track's removal
+    seq_halt(m->seq);
     for (unsigned int i = 0; i < seq_track_count(m->seq);)
         if (seq_track_remove(m->seq, seq_track_at(m->seq, i)) != 0)
             i++;

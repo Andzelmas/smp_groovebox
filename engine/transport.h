@@ -109,6 +109,8 @@ void transport_music_at_rt(TRANSPORT *transport, int64_t frame,
                            POSITION_MUSIC *out);
 
 double transport_beat_at(const TRANSPORT_POS *pos, int64_t frame);
+// the first frame at or after beat as an offset in pos's cycle, kept inside it
+NFRAMES_T transport_offset_at(const TRANSPORT_POS *pos, double beat);
 // the musical position of beat under pos's tempo and meter
 void transport_music(const TRANSPORT_POS *pos, double beat,
                      POSITION_MUSIC *out);
