@@ -22,6 +22,8 @@ int ub_fits(UB_EVENT* ub_ev, uint32_t size);
 uint32_t ub_item_get_size(UB_EVENT* ub_ev, uint32_t idx);
 //get the item count in the ub_ev->event_list
 uint32_t ub_size(UB_EVENT* ub_ev);
+//bytes from the event_list start to the end of the last item
+uint32_t ub_bytes(UB_EVENT* ub_ev);
 //get the idx item address as void* from ub_ev->event_list
 void* ub_item_get(UB_EVENT* ub_ev, uint32_t idx);
 //empty the ub_ev->event_list, ub_ev->items and ub_ev->current_size become 0

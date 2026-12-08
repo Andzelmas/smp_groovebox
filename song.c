@@ -28,6 +28,8 @@
 #define SONG_STATES_MAX 999999999UL
 // a CLAP plugin's state in the states folder: <id> and this
 #define SONG_CLAP_STATE_EXT ".clapstate"
+// the most a clear waits for the graph to end the dropped edges' notes
+#define SONG_GRAPH_WAIT_MS 1000
 // the owners every run has, as an edge names them. A plugin's is its id
 #define SONG_OWNER_ROOT "root"
 #define SONG_OWNER_SAMPLER "sampler"
@@ -776,8 +778,6 @@ static void song_clear(const SONG *song) {
         if (smp_stop_and_remove_sample(smp) != 0)
             i++;
     }
-    // every track's notes end in one cycle, not a cycle per track's removal
-    seq_halt(m->seq);
     for (unsigned int i = 0; i < seq_track_count(m->seq);)
         if (seq_track_remove(m->seq, seq_track_at(m->seq, i)) != 0)
             i++;
@@ -794,6 +794,13 @@ static void song_clear(const SONG *song) {
             if (graph_disconnect_keys(m->graph, port.key, peer.key) != 0)
                 c++;
     }
+    // the dropped edges' note-offs go out before the links do
+    if (graph_plan_update(m->graph) != 0)
+        log_append_logfile("song: no graph plan without the edges, notes "
+                           "may hang\n");
+    const struct timespec ms = {.tv_sec = 0, .tv_nsec = 1000000};
+    for (int t = 0; t < SONG_GRAPH_WAIT_MS && !graph_plan_ran(m->graph); t++)
+        nanosleep(&ms, NULL);
     count = audio_backend_port_count(m->backend, BACKEND_PORT_LIST_EXPOSED);
     for (size_t i = 0; i < count; i++) {
         BackendPortInfo port;

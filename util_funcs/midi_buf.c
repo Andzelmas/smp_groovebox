@@ -72,16 +72,32 @@ bool midi_buf_push(MIDI_BUF *buf, uint32_t frame, const uint8_t *data,
     return true;
 }
 
-bool midi_buf_fits(const MIDI_BUF *buf, uint32_t size) {
-    if (!buf || size > UINT32_MAX - sizeof(MIDI_ITEM))
+static uint64_t align_up(uint64_t bytes) {
+    return (bytes + UB_ALIGN - 1) & ~(uint64_t)(UB_ALIGN - 1);
+}
+
+bool midi_buf_fits(const MIDI_BUF *buf, uint32_t size, uint32_t keep) {
+    if (!buf)
         return false;
-    return ub_fits(buf->ub, (uint32_t)sizeof(MIDI_ITEM) + size);
+    // what follows starts aligned
+    uint64_t need = (uint64_t)sizeof(MIDI_ITEM) + size;
+    if (keep > 0)
+        need = align_up(need) + keep;
+    return need <= UINT32_MAX && ub_fits(buf->ub, (uint32_t)need);
 }
 
 uint32_t midi_buf_count(const MIDI_BUF *buf) {
     if (!buf)
         return 0;
     return ub_size(buf->ub);
+}
+
+uint32_t midi_buf_bytes(const MIDI_BUF *buf) {
+    if (!buf)
+        return 0;
+    // items start aligned from 0
+    uint64_t bytes = align_up(ub_bytes(buf->ub));
+    return bytes > UINT32_MAX ? UINT32_MAX : (uint32_t)bytes;
 }
 
 MIDI_BUF_ITER midi_buf_iter(const MIDI_BUF *buf) {

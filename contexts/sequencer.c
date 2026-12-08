@@ -592,17 +592,14 @@ static bool track_halt(SEQ_TRACK *track) {
            atomic_load(&rt->idle_at) != rt->reqs_sent;
 }
 
-static SEQ_TRACK *halt_track(SEQUENCER *seq, SEQ_TRACK *only, unsigned int i) {
-    return only ? only : (SEQ_TRACK *)store_ordered(&seq->tracks, i);
-}
-
-// only, or every track for NULL. The graph may not run any more - never waits
-// for good
-static void tracks_halt(SEQUENCER *seq, SEQ_TRACK *only) {
-    unsigned int count = only ? 1 : seq->tracks.count;
+// the graph may not run any more - never waits for good
+void seq_halt(SEQUENCER *seq) {
+    if (!seq)
+        return;
+    unsigned int count = seq->tracks.count;
     bool wait = false;
     for (unsigned int i = 0; i < count; i++) {
-        SEQ_TRACK *track = halt_track(seq, only, i);
+        SEQ_TRACK *track = (SEQ_TRACK *)store_ordered(&seq->tracks, i);
         track->halting = track_halt(track);
         wait = wait || track->halting;
     }
@@ -611,16 +608,11 @@ static void tracks_halt(SEQUENCER *seq, SEQ_TRACK *only) {
         nanosleep(&ms, NULL);
         wait = false;
         for (unsigned int i = 0; i < count; i++) {
-            SEQ_TRACK *track = halt_track(seq, only, i);
+            SEQ_TRACK *track = (SEQ_TRACK *)store_ordered(&seq->tracks, i);
             if (track->halting && !atomic_load(&track->rt->halted))
                 wait = true;
         }
     }
-}
-
-void seq_halt(SEQUENCER *seq) {
-    if (seq)
-        tracks_halt(seq, NULL);
 }
 
 uint32_t seq_track_add(SEQUENCER *seq, uint32_t num) {
@@ -655,8 +647,6 @@ int seq_track_remove(SEQUENCER *seq, int track_id) {
     SEQ_TRACK *track = track_get(seq, track_id);
     if (!track)
         return -1;
-    // while its edges still reach the instruments
-    tracks_halt(seq, track);
     for (unsigned int i = 0; i < seq->clips.slots; i++) {
         SEQ_ITEM *clip = seq->clips.items[i];
         if (clip && clip->parent_uid == track->item.uid)
@@ -1451,7 +1441,7 @@ static bool track_process_rt(void *arg, NFRAMES_T nframes) {
         atomic_store(&rt->ack, plan->gen);
     MIDI_BUF *out = graph_port_midi_rt(rt->port);
     if (atomic_load(&rt->halt)) {
-        // the edges' delays would hold the note-offs past the node's removal
+        // the edges' delays would hold the note-offs past the last cycle
         graph_port_midi_flush_rt(rt->port);
         if (notes_end_rt(rt, out, 0))
             atomic_store(&rt->halted, true);

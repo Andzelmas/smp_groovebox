@@ -18,6 +18,9 @@
 #define MIDI_REC_ALIGN 8
 // a record's size: the rest of the ring is unused, the next is at 0
 #define MIDI_REC_SKIP UINT32_MAX
+#define MIDI_CC_SUSTAIN 64
+// a bit per (channel, pitch)
+#define HELD_WORDS (16 * 128 / 64)
 
 // heap record, never moves while it exists
 struct _graph_port {
@@ -87,6 +90,9 @@ typedef struct {
     GraphLatencyRange latency;
     // frames, the largest delay on its edges
     uint32_t delay;
+    // a MIDI input's dropped edges to end, into GRAPH_PLAN.ends
+    size_t end_first;
+    size_t end_count;
 } PLAN_PORT;
 
 typedef struct {
@@ -139,6 +145,20 @@ typedef struct {
     uint8_t ring[]; // MIDI_LINE_BYTES
 } MIDI_LINE;
 
+// the notes and sustain pedals a MIDI edge left on at its input, past its
+// delay. Shared by the plans that keep the edge; the plans after it is dropped
+// end them there
+typedef struct {
+    const GRAPH_PORT *from; // the edge's source, compared only
+    unsigned int plans;     // [main-thread] holding it, freed at 0
+    // [audio-thread] (channel, pitch) on, channels with CC64 down
+    uint64_t notes[HELD_WORDS];
+    uint16_t pedals;
+    // [audio-thread] -> [main-thread]: dropped, all ended. Carried into the
+    // next plan until then
+    atomic_bool ended;
+} MIDI_HELD;
+
 // what graph_process_rt runs, never changed once published. Buffers are
 // copied in, [audio-thread] touches no GRAPH_PORT field but the rt slot
 typedef struct _graph_plan GRAPH_PLAN;
@@ -163,6 +183,11 @@ struct _graph_plan {
     uint32_t *midi_delays;
     // per midi_srcs entry, NULL without a delay or a line kept for the edge
     MIDI_LINE **midi_lines;
+    // per midi_srcs entry
+    MIDI_HELD **midi_held;
+    // the dropped edges' tables still to end, by input
+    MIDI_HELD **ends;
+    size_t end_count;
     // what an input without sources reads
     SAMPLE_T *silence;
     MIDI_BUF *midi_empty;
@@ -219,9 +244,11 @@ struct _graph {
     size_t peer_view_max;
     uint64_t peer_view_source;
     uint64_t peer_view_generation;
-    // the newest plan and the gen [audio-thread] last started a cycle with
+    // the newest plan and the gens [audio-thread] last started and finished a
+    // cycle with
     _Atomic(GRAPH_PLAN *) plan;
     atomic_uint ack;
+    atomic_uint ran;
     unsigned int plan_gen;    // the newest plan's, 0 = none yet
     uint64_t plan_built_from; // generation it was built from
     GRAPH_PLAN *retired_plans;
@@ -399,6 +426,20 @@ static void midi_line_release(MIDI_LINE *line) {
     free(line);
 }
 
+static MIDI_HELD *held_new(const GRAPH_PORT *from) {
+    MIDI_HELD *held = calloc(1, sizeof(MIDI_HELD));
+    if (!held)
+        return NULL;
+    held->from = from;
+    atomic_init(&held->ended, false);
+    return held;
+}
+
+static void held_release(MIDI_HELD *held) {
+    if (held && --held->plans == 0)
+        free(held);
+}
+
 static void plan_free(GRAPH_PLAN *plan) {
     if (!plan)
         return;
@@ -406,6 +447,10 @@ static void plan_free(GRAPH_PLAN *plan) {
         line_release(plan->audio_lines[i]);
     for (size_t i = 0; plan->midi_lines && i < plan->midi_src_count; i++)
         midi_line_release(plan->midi_lines[i]);
+    for (size_t i = 0; plan->midi_held && i < plan->midi_src_count; i++)
+        held_release(plan->midi_held[i]);
+    for (size_t i = 0; i < plan->end_count; i++)
+        held_release(plan->ends[i]);
     free(plan->nodes);
     free(plan->ports);
     free(plan->audio_srcs);
@@ -414,6 +459,8 @@ static void plan_free(GRAPH_PLAN *plan) {
     free(plan->midi_srcs);
     free(plan->midi_delays);
     free(plan->midi_lines);
+    free(plan->midi_held);
+    free(plan->ends);
     free(plan->ep_from);
     free(plan->ep_to);
     free(plan->ep_paths);
@@ -483,6 +530,7 @@ GRAPH *graph_new(uint32_t max_buffer_size) {
     }
     atomic_init(&graph->plan, NULL);
     atomic_init(&graph->ack, 0U);
+    atomic_init(&graph->ran, 0U);
     return graph;
 }
 
@@ -1251,27 +1299,43 @@ static DELAY_LINE *line_kept(const GRAPH_PLAN *old, const GRAPH_PORT *in,
     return NULL;
 }
 
-// the MIDI line the newest plan has for the edge src -> in, at any delay
-static MIDI_LINE *midi_line_kept(const GRAPH_PLAN *old, const GRAPH_PORT *in,
-                                 const GRAPH_PORT *src) {
-    const PLAN_PORT *old_in = old_input(old, in);
+// the edge src -> old_in in old, its index into the MIDI source arrays.
+// SIZE_MAX when old has not the edge
+static size_t old_midi_edge(const GRAPH_PLAN *old, const PLAN_PORT *old_in,
+                            const GRAPH_PORT *src) {
     for (size_t e = 0; old_in && e < old_in->src_count; e++) {
-        MIDI_LINE *line = old->midi_lines[old_in->src_first + e];
-        if (line && line->from == src)
-            return line;
+        if (old->midi_held[old_in->src_first + e]->from == src)
+            return old_in->src_first + e;
     }
-    return NULL;
+    return SIZE_MAX;
 }
 
-// a MIDI edge's line: kept from the newest plan while the edge lasts, so what
-// it holds still goes out, else an empty new one for a delay. false on
+static bool midi_source_of(const PLAN_PORT *in, const GRAPH_PORT *src) {
+    for (size_t e = 0; e < in->src_count; e++) {
+        if (in->port->peers[e] == src)
+            return true;
+    }
+    return false;
+}
+
+// a MIDI edge's table and line: kept from the newest plan while the edge lasts,
+// so what the line holds still goes out, else new ones - a line only for a
+// delay. Then what the input ends: the tables of the edges the newest plan had
+// and this one drops, and those the newest plan had not ended yet. false on
 // allocation failure
-static bool plan_midi_lines_build(const GRAPH_PLAN *old, GRAPH_PLAN *plan,
-                                  const PLAN_PORT *in) {
+static bool plan_midi_edges_build(GRAPH *graph, const GRAPH_PLAN *old,
+                                  GRAPH_PLAN *plan, PLAN_PORT *in) {
+    const PLAN_PORT *old_in = old_input(old, in->port);
     for (size_t e = 0; e < in->src_count; e++) {
         size_t s = in->src_first + e;
         const GRAPH_PORT *src = in->port->peers[e];
-        MIDI_LINE *line = midi_line_kept(old, in->port, src);
+        size_t o = old_midi_edge(old, old_in, src);
+        MIDI_HELD *held = o != SIZE_MAX ? old->midi_held[o] : held_new(src);
+        if (!held)
+            return false;
+        held->plans++;
+        plan->midi_held[s] = held;
+        MIDI_LINE *line = o != SIZE_MAX ? old->midi_lines[o] : NULL;
         if (!line && plan->midi_delays[s] == 0)
             continue;
         if (!line)
@@ -1281,12 +1345,35 @@ static bool plan_midi_lines_build(const GRAPH_PLAN *old, GRAPH_PLAN *plan,
         line->plans++;
         plan->midi_lines[s] = line;
     }
+    in->end_first = plan->end_count;
+    for (size_t e = 0; old_in && e < old_in->src_count; e++) {
+        MIDI_HELD *held = old->midi_held[old_in->src_first + e];
+        if (midi_source_of(in, held->from))
+            continue;
+        held->plans++;
+        plan->ends[plan->end_count++] = held;
+    }
+    // one ending meanwhile is carried with nothing left
+    for (size_t e = 0; old_in && e < old_in->end_count; e++) {
+        MIDI_HELD *held = old->ends[old_in->end_first + e];
+        if (atomic_load(&held->ended))
+            continue;
+        held->plans++;
+        plan->ends[plan->end_count++] = held;
+    }
+    in->end_count = plan->end_count - in->end_first;
+    if (in->end_count == 0)
+        return true;
+    // the old plans do not read a buffer they did not have
+    if (!input_sum_reserve(graph, in->port))
+        return false;
+    in->midi_buf = in->port->midi_buf;
     return true;
 }
 
 // a line per delayed audio edge, kept from the newest plan or a silent new
-// one. An input with one reads through its own buffer. The MIDI edges' lines.
-// false on allocation failure
+// one. An input with one reads through its own buffer. The MIDI edges' tables,
+// lines and ends. false on allocation failure
 static bool plan_lines_build(GRAPH *graph, GRAPH_PLAN *plan) {
     const GRAPH_PLAN *old = atomic_load(&graph->plan);
     // a port removed since is freed only once this plan is acked
@@ -1295,7 +1382,7 @@ static bool plan_lines_build(GRAPH *graph, GRAPH_PLAN *plan) {
     for (size_t i = 0; i < plan->port_count; i++) {
         PLAN_PORT *in = &plan->ports[i];
         if (in->type != PORT_TYPE_AUDIO) {
-            if (!plan_midi_lines_build(old, plan, in))
+            if (!plan_midi_edges_build(graph, old, plan, in))
                 return false;
             continue;
         }
@@ -1330,6 +1417,9 @@ static bool plan_lines_build(GRAPH *graph, GRAPH_PLAN *plan) {
 // nodes in edge order (Kahn, ties in add order), per node its ports, per input
 // its sources. NULL on allocation failure
 static GRAPH_PLAN *plan_build(GRAPH *graph) {
+    const GRAPH_PLAN *old = atomic_load(&graph->plan);
+    // each of its edges dropped, each of its ends carried
+    size_t end_max = old ? old->midi_src_count + old->end_count : 0;
     size_t n = graph->node_count;
     size_t port_total = 0;
     size_t audio_total = 0;
@@ -1377,6 +1467,9 @@ static GRAPH_PLAN *plan_build(GRAPH *graph) {
             calloc(midi_total ? midi_total : 1, sizeof(uint32_t));
         plan->midi_lines =
             calloc(midi_total ? midi_total : 1, sizeof(MIDI_LINE *));
+        plan->midi_held =
+            calloc(midi_total ? midi_total : 1, sizeof(MIDI_HELD *));
+        plan->ends = malloc(sizeof(MIDI_HELD *) * (end_max ? end_max : 1));
         plan->midi_src_count = midi_total;
         plan->ep_from =
             malloc(sizeof(GRAPH_PORT *) * (from_total ? from_total : 1));
@@ -1387,7 +1480,8 @@ static GRAPH_PLAN *plan_build(GRAPH *graph) {
     if (!plan || !order || !plan->nodes || !plan->ports || !plan->audio_srcs ||
         !plan->audio_delays || !plan->audio_lines || !plan->clamps ||
         !plan->midi_srcs || !plan->midi_delays || !plan->midi_lines ||
-        !plan->ep_from || !plan->ep_to || !plan->ep_paths)
+        !plan->midi_held || !plan->ends || !plan->ep_from || !plan->ep_to ||
+        !plan->ep_paths)
         goto fail;
 
     // the queue doubles as the order
@@ -1615,7 +1709,7 @@ static MIDI_BUF *midi_line_run_rt(MIDI_LINE *line, const MIDI_BUF *src,
         uint32_t frame =
             (int32_t)(rec.due - line->now) < 0 ? 0 : rec.due - line->now;
         // a full cycle holds the rest back for the next
-        if (frame >= nframes || !midi_buf_fits(line->out, rec.size))
+        if (frame >= nframes || !midi_buf_fits(line->out, rec.size, 0))
             break;
         midi_buf_push(line->out, frame, &line->ring[line->head + sizeof(rec)],
                       rec.size);
@@ -1627,8 +1721,60 @@ static MIDI_BUF *midi_line_run_rt(MIDI_LINE *line, const MIDI_BUF *src,
     return line->out;
 }
 
+// [audio-thread] what arrives through the edge this cycle. A data byte's top
+// bit is not checked by the buffers
+static void held_note_rt(MIDI_HELD *held, const MIDI_BUF *buf) {
+    MIDI_BUF_ITER it = midi_buf_iter(buf);
+    MIDI_EVENT ev;
+    while (midi_buf_next(&it, &ev)) {
+        const uint8_t *d = ev.data;
+        uint8_t type = midi_type(d);
+        if (type == MIDI_NOTE_ON || type == MIDI_NOTE_OFF) {
+            unsigned int bit = midi_channel(d) * 128U + (d[1] & 0x7FU);
+            uint64_t mask = (uint64_t)1 << (bit % 64);
+            if (midi_is_note_on(d))
+                held->notes[bit / 64] |= mask;
+            else
+                held->notes[bit / 64] &= ~mask;
+        } else if (type == MIDI_CC && (d[1] & 0x7F) == MIDI_CC_SUSTAIN) {
+            uint16_t ch = (uint16_t)(1U << midi_channel(d));
+            if ((d[2] & 0x7F) >= 64)
+                held->pedals |= ch;
+            else
+                held->pedals &= (uint16_t)~ch;
+        }
+    }
+}
+
+// [audio-thread] CC64 0 for its pedals, then note-offs, at the first frame
+// while keep bytes stay free, each cleared as it goes out. The rest waits for
+// the next cycle
+static void held_end_rt(MIDI_HELD *held, MIDI_BUF *buf, uint32_t keep) {
+    while (held->pedals) {
+        unsigned int ch = (unsigned int)__builtin_ctz(held->pedals);
+        uint8_t msg[3] = {(uint8_t)(MIDI_CC | ch), MIDI_CC_SUSTAIN, 0};
+        if (!midi_buf_fits(buf, 3, keep) || !midi_buf_push(buf, 0, msg, 3))
+            return;
+        held->pedals &= (uint16_t)(held->pedals - 1);
+    }
+    for (unsigned int w = 0; w < HELD_WORDS; w++) {
+        while (held->notes[w]) {
+            unsigned int bit =
+                w * 64 + (unsigned int)__builtin_ctzll(held->notes[w]);
+            uint8_t msg[3] = {(uint8_t)(MIDI_NOTE_OFF | bit / 128),
+                              (uint8_t)(bit % 128),
+                              MIDI_RELEASE_VELOCITY_DEFAULT};
+            if (!midi_buf_fits(buf, 3, keep) || !midi_buf_push(buf, 0, msg, 3))
+                return;
+            held->notes[w] &= held->notes[w] - 1;
+        }
+    }
+    atomic_store(&held->ended, true);
+}
+
 // the input's rt slots: silence / empty, its one undelayed source, or the sum
-// of its sources, each through its line if it has one
+// of its sources, each through its line if it has one. While it has a dropped
+// edge to end, its own buffer: the ends first, in the room its sources leave
 static void plan_input_rt(const GRAPH_PLAN *plan, const PLAN_PORT *in,
                           NFRAMES_T nframes) {
     in->port->rt_latency = in->latency;
@@ -1661,9 +1807,25 @@ static void plan_input_rt(const GRAPH_PLAN *plan, const PLAN_PORT *in,
         heard[s] = line ? midi_line_run_rt(line, plan->midi_srcs[i],
                                            plan->midi_delays[i], nframes)
                         : plan->midi_srcs[i];
+        held_note_rt(plan->midi_held[i], heard[s]);
     }
+    MIDI_HELD *const *ends = &plan->ends[in->end_first];
+    bool ending = false;
+    for (size_t e = 0; e < in->end_count && !ending; e++)
+        ending = !atomic_load(&ends[e]->ended);
     MIDI_BUF *buf = plan->midi_empty;
-    if (n == 1) {
+    if (ending) {
+        buf = in->midi_buf;
+        midi_buf_clear(buf, nframes);
+        uint32_t keep = 0;
+        for (uint32_t s = 0; s < n; s++)
+            keep += midi_buf_bytes(heard[s]);
+        for (size_t e = 0; e < in->end_count; e++) {
+            if (!atomic_load(&ends[e]->ended))
+                held_end_rt(ends[e], buf, keep);
+        }
+        midi_buf_merge(buf, (const MIDI_BUF *const *)heard, n);
+    } else if (n == 1) {
         buf = heard[0];
     } else if (n > 1) {
         buf = in->midi_buf;
@@ -1706,6 +1868,19 @@ void graph_process_rt(GRAPH *graph, NFRAMES_T nframes) {
                 midi_buf_clear(outs[p].midi_buf, nframes);
         }
     }
+    atomic_store(&graph->ran, plan->gen);
+}
+
+bool graph_plan_ran(const GRAPH *graph) {
+    if (!graph)
+        return false;
+    if (atomic_load(&graph->ran) != graph->plan_gen)
+        return false;
+    const GRAPH_PLAN *plan = atomic_load(&graph->plan);
+    for (size_t i = 0; plan && i < plan->end_count; i++)
+        if (!atomic_load(&plan->ends[i]->ended))
+            return false;
+    return true;
 }
 
 void graph_midi_drops_take(GRAPH *graph, GRAPH_DROPS_FN fn, void *arg) {

@@ -70,10 +70,11 @@ void song_clean(SONG *song);
 SONG_RESULT song_save(SONG *song, const char *path);
 // replace the song with the one at path, a song folder as song_save takes it
 // or its .json file. A file that is not a song changes nothing. Becomes the
-// current song
+// current song. Replacing waits, up to a second, for the audio thread to end
+// the old song's notes, also those leaving through the exposed MIDI outputs
 SONG_RESULT song_load(SONG *song, const char *path);
 // load the template, or without one (or one that is not a song) empty the
 // song: no plugins, samples, tracks or edges, the transport's and the synth's
 // params at their defaults and the MIDI clock wired to the exposed
-// AUDIO_BACKEND_MIDI_CLOCK_OUT. Leaves no current song
+// AUDIO_BACKEND_MIDI_CLOCK_OUT. Leaves no current song. Waits as song_load
 void song_new(SONG *song);

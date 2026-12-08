@@ -116,9 +116,8 @@ int seq_update(SEQUENCER *seq);
 // when num is 0 or taken, with its node and a MIDI out. Its params: Channel,
 // Mute, Quant. Returns its uid, 0 on failure
 uint32_t seq_track_add(SEQUENCER *seq, uint32_t num);
-// the track, its clips and its node with the node's edges. Its sounding notes
-// end first, as seq_halt's - no wait when nothing plays or is queued. -1 on
-// error
+// the track, its clips and its node with the node's edges - the graph ends
+// the notes they left sounding. -1 on error
 int seq_track_remove(SEQUENCER *seq, int track_id);
 // queues a stop for the track's process; it replaces a launch or stop the
 // process has not acted on. Once the transport rolls, it ends the clip at the
