@@ -1589,12 +1589,16 @@ static const DataOps synth_ops = {
     .name = synth_name,
 };
 
-// DataAction.id of the Sequencer's COMMAND, and of a track's
+// DataAction.id of the Sequencer's COMMAND, and of a track's and a clip's
 enum {
     SEQ_ACTION_ADD_TRACK = 0,
 };
 enum {
     TRACK_ACTION_ADD_CLIP = 0,
+    TRACK_ACTION_STOP,
+};
+enum {
+    CLIP_ACTION_LAUNCH = 0,
 };
 
 // a sequencer clip. user_data is the handle from seq_clip_handle
@@ -1633,6 +1637,15 @@ static size_t cx_clip_action_list(void *user_data, void *root_user_data,
     size_t n = 0;
     if (n < cap)
         out[n++] = (DataAction){
+            .type = DATA_ACTION_COMMAND,
+            .id = CLIP_ACTION_LAUNCH,
+            .label = "Launch",
+            .tooltip = "Play this clip from its track's next Quant boundary",
+            .enabled = true,
+            .style = DATA_ACTION_STYLE_NORMAL,
+        };
+    if (n < cap)
+        out[n++] = (DataAction){
             .type = DATA_ACTION_REMOVE,
             .label = "Remove",
             .tooltip = "Remove this clip",
@@ -1655,6 +1668,9 @@ static DataActionResult cx_clip_action_do(void *user_data, void *root_user_data,
         return app_param_config_reload(root_user_data,
                                        seq_clip_params(seq, clip),
                                        PARAM_CONFIG_KIND_SEQ_CLIP, "");
+    if (req->type == DATA_ACTION_COMMAND && req->id == CLIP_ACTION_LAUNCH)
+        return seq_clip_launch(seq, clip) == 0 ? DATA_ACTION_OK
+                                               : DATA_ACTION_ERR_DATA;
     if (req->type != DATA_ACTION_REMOVE)
         return DATA_ACTION_ERR_INVALID;
     return seq_clip_remove(seq, clip) == 0 ? DATA_ACTION_OK
@@ -1670,7 +1686,8 @@ _Static_assert((int)DATA_SEQ_EDIT_INSERT == (int)SEQ_EDIT_INSERT &&
                    (int)DATA_SEQ_EDIT_SET == (int)SEQ_EDIT_SET,
                "edit ops");
 _Static_assert(DATA_SEQ_PLAYING == SEQ_CLIP_PLAYING &&
-                   DATA_SEQ_QUEUED == SEQ_CLIP_QUEUED,
+                   DATA_SEQ_QUEUED == SEQ_CLIP_QUEUED &&
+                   DATA_SEQ_STOPPING == SEQ_CLIP_STOPPING,
                "play flags");
 
 static DataSeqEvent seq_event_to_data(const SEQ_EVENT *ev) {
@@ -1823,6 +1840,15 @@ static size_t cx_track_action_list(void *user_data, void *root_user_data,
         };
     if (n < cap)
         out[n++] = (DataAction){
+            .type = DATA_ACTION_COMMAND,
+            .id = TRACK_ACTION_STOP,
+            .label = "Stop",
+            .tooltip = "Stop this track's clip at its next Quant boundary",
+            .enabled = true,
+            .style = DATA_ACTION_STYLE_NORMAL,
+        };
+    if (n < cap)
+        out[n++] = (DataAction){
             .type = DATA_ACTION_REMOVE,
             .label = "Remove",
             .tooltip = "Remove this track and its clips",
@@ -1848,7 +1874,12 @@ static DataActionResult cx_track_action_do(void *user_data,
     if (req->type == DATA_ACTION_REMOVE)
         return seq_track_remove(seq, track) == 0 ? DATA_ACTION_OK
                                                  : DATA_ACTION_ERR_DATA;
-    if (req->type != DATA_ACTION_COMMAND || req->id != TRACK_ACTION_ADD_CLIP)
+    if (req->type != DATA_ACTION_COMMAND)
+        return DATA_ACTION_ERR_INVALID;
+    if (req->id == TRACK_ACTION_STOP)
+        return seq_track_stop(seq, track) == 0 ? DATA_ACTION_OK
+                                               : DATA_ACTION_ERR_DATA;
+    if (req->id != TRACK_ACTION_ADD_CLIP)
         return DATA_ACTION_ERR_INVALID;
     uint32_t uid = seq_clip_add(seq, track, 0);
     if (uid == 0)

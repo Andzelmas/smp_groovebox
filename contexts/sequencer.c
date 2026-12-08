@@ -15,6 +15,9 @@
 #define SEQ_REQ_QUEUE 16
 // how long a halt waits for the processes
 #define SEQ_HALT_WAIT_MS 1000
+// reads of a play snapshot torn by the process's writes before the last
+// whole one is kept
+#define SEQ_PLAY_TRIES 64
 #define SEQ_MIDI_CHANNELS 16
 // the Length param, bars of the clip's meter
 #define SEQ_CLIP_LENGTH_DEFAULT 4
@@ -41,6 +44,7 @@ enum seqClipParamId {
     SEQ_CLIP_PARAM_LENGTH,
     SEQ_CLIP_PARAM_METER_NUM,
     SEQ_CLIP_PARAM_METER_DEN,
+    SEQ_CLIP_PARAM_LOOP,
     SEQ_CLIP_PARAM_COUNT
 };
 
@@ -63,6 +67,8 @@ typedef struct {
 typedef struct {
     unsigned int refs; // [main-thread] holders, freed at 0
     uint32_t ticks;
+    // false: a one-shot
+    bool loop;
     size_t count;
     SEQ_EVENT events[];
 } SEQ_COMPILED;
@@ -83,6 +89,15 @@ struct _seq_plan {
     size_t count;
     SEQ_PLAN_CLIP clips[];
 };
+
+// what a track's process last published
+typedef struct {
+    // the playing clip, 0 = none, and its tick
+    uint32_t clip_uid;
+    uint32_t tick;
+    // reqs_taken as of the last cycle that ended with no request waiting
+    unsigned int done;
+} SEQ_PLAY;
 
 // a sounding note, by its pitch. Ticks count from the track's anchor
 typedef struct {
@@ -116,16 +131,31 @@ typedef struct {
     // [audio-thread] -> [main-thread]: reqs_taken as of the last cycle that
     // ended with nothing playing, queued or sounding
     atomic_uint idle_at;
+    // [audio-thread] -> [main-thread]: a SEQ_PLAY each cycle, a seqlock -
+    // play_seq is odd while the process writes the fields. All seq_cst, so
+    // main's field loads stay between its two play_seq loads
+    atomic_uint play_seq;
+    atomic_uint play_clip;
+    atomic_uint play_tick;
+    atomic_uint play_done;
     // [main-thread]
     unsigned int plan_gen;
     SEQ_PLAN *retired;
     unsigned int reqs_sent;
+    // the newest request sent, the last whole SEQ_PLAY read
+    SEQ_REQ req_last;
+    SEQ_PLAY play;
     // [audio-thread] the newest request not acted on yet; how many were read
     SEQ_REQ queued;
     unsigned int reqs_taken;
-    // the playing clip, 0 = none, and the beat of its tick 0
+    // the playing clip, 0 = none, the beat of its tick 0 and the tick the
+    // last cycle reached. Its Loop as last seen; a one-shot plays its pass:
+    // the ticks from pass * its length
     uint32_t clip_uid;
     double anchor;
+    uint32_t tick;
+    bool clip_loop;
+    int64_t pass;
     // the plan the sounding notes were last checked against
     unsigned int plan_seen;
     // the last cycle: rolled, its grid_to and beat_type
@@ -134,6 +164,9 @@ typedef struct {
     double beat_type;
     SEQ_NOTE notes[SEQ_NOTE_MAX + 1];
     unsigned int sounding;
+    // notes a full out kept from ending at a switch or a one-shot's end:
+    // they end at the next cycle's first frame
+    bool end_pending;
 } SEQ_TRACK_RT;
 
 static bool track_process_rt(void *arg, NFRAMES_T nframes);
@@ -362,18 +395,23 @@ static int track_params_init(SEQ_TRACK *track) {
     return 0;
 }
 
-// Meter_Den by the den, the rest plain numbers
+// Meter_Den by the den, Loop by name, the rest plain numbers
 static unsigned int clip_val_to_string(const void *user_data, int val_id,
                                        PARAM_T value, char *ret_string,
                                        uint32_t string_len) {
     const SEQ_CLIP *clip = (const SEQ_CLIP *)user_data;
     if (!clip || !ret_string || string_len == 0)
         return 0;
+    static const char *const loop_names[] = {"Off", "On"};
     int written = 0;
     if (val_id == clip->val[SEQ_CLIP_PARAM_METER_DEN] && value >= 0 &&
         value < SEQ_METER_DENS)
         written = snprintf(ret_string, string_len, "%u",
                            (unsigned int)meter_dens[(int)value]);
+    else if (val_id == clip->val[SEQ_CLIP_PARAM_LOOP] && value >= 0 &&
+             value <= 1)
+        written =
+            snprintf(ret_string, string_len, "%s", loop_names[(int)value]);
     else
         written = snprintf(ret_string, string_len, "%g", value);
     return written > 0 ? 1 : 0;
@@ -396,6 +434,9 @@ static int clip_params_init(SEQ_CLIP *clip) {
         params, "Meter_Den", "meter_den", SEQ_METER_DEN_DEFAULT, 0,
         SEQ_METER_DENS - 1, 1, 0, SEQ_CLIP_PARAM_METER_DEN, PARAM_FLAG_ENUM,
         0, NULL);
+    clip->val[SEQ_CLIP_PARAM_LOOP] =
+        param_add_param(params, "Loop", "loop", 1, 0, 1, 1, 0,
+                        SEQ_CLIP_PARAM_LOOP, PARAM_FLAG_ENUM, 0, NULL);
     for (int i = SEQ_CLIP_PARAM_NONE + 1; i < SEQ_CLIP_PARAM_COUNT; i++)
         if (clip->val[i] < 0)
             return -1;
@@ -444,6 +485,10 @@ static SEQ_TRACK_RT *track_rt_new(TRANSPORT *transport) {
     atomic_init(&rt->halt, false);
     atomic_init(&rt->halted, false);
     atomic_init(&rt->idle_at, 0U);
+    atomic_init(&rt->play_seq, 0U);
+    atomic_init(&rt->play_clip, 0U);
+    atomic_init(&rt->play_tick, 0U);
+    atomic_init(&rt->play_done, 0U);
     rt->transport = transport;
     rt->reqs = ring_buffer_init(sizeof(SEQ_REQ), SEQ_REQ_QUEUE);
     if (!rt->reqs) {
@@ -770,13 +815,48 @@ uint32_t seq_clip_ticks(SEQUENCER *seq, int clip_id) {
     return clip ? clip_ticks(clip) : 0;
 }
 
+// the process's last SEQ_PLAY. A read its writes tore is tried again, then
+// the last whole one stays
+static SEQ_PLAY track_play(SEQ_TRACK_RT *rt) {
+    for (int i = 0; i < SEQ_PLAY_TRIES; i++) {
+        unsigned int seq = atomic_load(&rt->play_seq);
+        if (seq & 1)
+            continue;
+        SEQ_PLAY play = {.clip_uid = atomic_load(&rt->play_clip),
+                         .tick = atomic_load(&rt->play_tick),
+                         .done = atomic_load(&rt->play_done)};
+        if (atomic_load(&rt->play_seq) == seq) {
+            rt->play = play;
+            break;
+        }
+    }
+    return rt->play;
+}
+
 uint32_t seq_clip_play_state(SEQUENCER *seq, int clip_id, uint32_t *out_tick) {
-    (void)seq;
-    (void)clip_id;
     if (out_tick)
         *out_tick = 0;
-    // no track plays its clips yet
-    return 0;
+    SEQ_CLIP *clip = clip_get(seq, clip_id);
+    if (!clip)
+        return 0;
+    SEQ_TRACK_RT *rt = clip_track(seq, clip)->rt;
+    SEQ_PLAY play = track_play(rt);
+    // the newest request waits: the process has not read it or not acted on
+    // it yet
+    bool waits = play.done != rt->reqs_sent;
+    uint32_t uid = clip->item.uid;
+    uint32_t flags = 0;
+    if (play.clip_uid == uid) {
+        flags |= SEQ_CLIP_PLAYING;
+        if (out_tick)
+            *out_tick = play.tick;
+        if (waits && rt->req_last.kind == SEQ_REQ_STOP)
+            flags |= SEQ_CLIP_STOPPING;
+    }
+    if (waits && rt->req_last.kind == SEQ_REQ_LAUNCH &&
+        rt->req_last.clip_uid == uid)
+        flags |= SEQ_CLIP_QUEUED;
+    return flags;
 }
 
 // a pre-edit event's place in the edit's work array
@@ -1043,6 +1123,7 @@ static SEQ_COMPILED *clip_compile(const SEQ_CLIP *clip) {
         return NULL;
     compiled->refs = 1;
     compiled->ticks = ticks;
+    compiled->loop = clip_param(clip, SEQ_CLIP_PARAM_LOOP) != 0;
     compiled->count = count;
     for (size_t i = 0; i < count; i++) {
         SEQ_EVENT ev = clip->events[i];
@@ -1055,7 +1136,8 @@ static SEQ_COMPILED *clip_compile(const SEQ_CLIP *clip) {
 
 static bool clip_stale(const SEQ_CLIP *clip) {
     return !clip->compiled || clip->compiled_from != clip->events_generation ||
-           clip->compiled->ticks != clip_ticks(clip);
+           clip->compiled->ticks != clip_ticks(clip) ||
+           clip->compiled->loop != (clip_param(clip, SEQ_CLIP_PARAM_LOOP) != 0);
 }
 
 // [audio-thread] from here to track_process_rt
@@ -1175,6 +1257,43 @@ static void clip_play_rt(SEQ_TRACK_RT *rt, const SEQ_CYCLE *c,
     notes_off_until_rt(rt, c, last);
 }
 
+// the clip's ticks first..last, none while muted. A one-shot plays only its
+// pass; once last reaches the pass's end it ends there, as a Stop would, and
+// the track idles
+static void clip_run_rt(SEQ_TRACK_RT *rt, const SEQ_CYCLE *c,
+                        const SEQ_COMPILED *clip, int64_t first, int64_t last,
+                        bool mute) {
+    int64_t from = rt->pass * clip->ticks;
+    int64_t to = from + clip->ticks;
+    bool end = !clip->loop && last >= to;
+    if (!clip->loop && first < from)
+        first = from;
+    if (end)
+        last = to - 1;
+    if (!mute)
+        clip_play_rt(rt, c, clip, first, last);
+    if (!end)
+        return;
+    rt->end_pending = !notes_end_rt(rt, c->out, tick_offset(rt, c, to));
+    rt->clip_uid = 0;
+}
+
+// clip's tick at the beat: a loop's phase, a one-shot's tick kept inside its
+// pass. Main reads it only while the clip plays
+static uint32_t play_tick_rt(const SEQ_TRACK_RT *rt, const SEQ_CYCLE *c,
+                             const SEQ_COMPILED *clip, double beat) {
+    if (!clip)
+        return 0;
+    int64_t ticks = clip->ticks;
+    int64_t tick = tick_after(rt, c, beat) - 1;
+    if (clip->loop)
+        return (uint32_t)(tick - div_floor(tick, ticks) * ticks);
+    tick -= rt->pass * ticks;
+    if (tick < 0)
+        return 0;
+    return (uint32_t)(tick < ticks ? tick : ticks - 1);
+}
+
 // a sounding note's event in clip, NULL once removed, moved or re-pitched
 static const SEQ_EVENT *note_event(const SEQ_COMPILED *clip, int pitch,
                                    const SEQ_NOTE *note) {
@@ -1240,6 +1359,11 @@ static void track_cycle_rt(SEQ_TRACK_RT *rt, const SEQ_PLAN *plan,
                    .out = out,
                    .tick_rate = SEQ_TICKS_WHOLE / pos->music.beat_type,
                    .channel = (uint8_t)channel};
+    // what a full out kept from ending: nothing started after it in that
+    // cycle (out stayed full), so all that sounds goes. The ends from here to
+    // the cycle's first note-on are at most one note-off a pitch: they fit
+    if (rt->end_pending)
+        rt->end_pending = !notes_end_rt(rt, out, 0);
 
     // the clip was removed since
     if (rt->queued.kind == SEQ_REQ_LAUNCH &&
@@ -1254,6 +1378,14 @@ static void track_cycle_rt(SEQ_TRACK_RT *rt, const SEQ_PLAN *plan,
         notes_check_rt(rt, clip, out);
         rt->plan_seen = plan->gen;
     }
+    // Loop turned off: the pass that holds the next tick is the last, none
+    // before the anchor
+    if (clip && rt->clip_loop && !clip->loop) {
+        int64_t next = tick_after(rt, &c, pos->grid_from);
+        rt->pass = next > 0 ? div_floor(next, clip->ticks) : 0;
+    }
+    if (clip)
+        rt->clip_loop = clip->loop;
 
     // the grid ranges of a run join, a gap is a locate. A new beat_type maps
     // beats to other ticks
@@ -1265,25 +1397,43 @@ static void track_cycle_rt(SEQ_TRACK_RT *rt, const SEQ_PLAN *plan,
     rt->rolling = pos->rolling;
     rt->grid_to = pos->grid_to;
     rt->beat_type = pos->music.beat_type;
-    if (!pos->rolling)
-        return;
-    int64_t first = tick_after(rt, &c, pos->grid_from);
-    double at = 0;
-    if (rt->queued.kind != SEQ_REQ_NONE && boundary_rt(pos, quant, &at)) {
-        // up to the boundary, the next clip's from it
-        if (clip && !mute)
-            clip_play_rt(rt, &c, clip, first,
-                         tick_after(rt, &c, nextafter(at, -INFINITY)) - 1);
-        notes_end_rt(rt, out, transport_offset_at(pos, at));
-        rt->clip_uid =
-            rt->queued.kind == SEQ_REQ_LAUNCH ? rt->queued.clip_uid : 0;
-        rt->queued.kind = SEQ_REQ_NONE;
-        rt->anchor = at;
-        clip = track_plan_find(plan, rt->clip_uid);
-        first = 0;
+    if (pos->rolling) {
+        int64_t first = tick_after(rt, &c, pos->grid_from);
+        double at = 0;
+        if (rt->queued.kind != SEQ_REQ_NONE && boundary_rt(pos, quant, &at)) {
+            // up to the boundary, the next clip's from it
+            if (clip)
+                clip_run_rt(rt, &c, clip, first,
+                            tick_after(rt, &c, nextafter(at, -INFINITY)) - 1,
+                            mute);
+            rt->end_pending =
+                !notes_end_rt(rt, out, transport_offset_at(pos, at));
+            rt->clip_uid =
+                rt->queued.kind == SEQ_REQ_LAUNCH ? rt->queued.clip_uid : 0;
+            rt->queued.kind = SEQ_REQ_NONE;
+            rt->anchor = at;
+            clip = track_plan_find(plan, rt->clip_uid);
+            rt->clip_loop = clip && clip->loop;
+            rt->pass = 0;
+            first = 0;
+        }
+        if (clip)
+            clip_run_rt(rt, &c, clip, first,
+                        tick_after(rt, &c, pos->grid_to) - 1, mute);
     }
-    if (clip && !mute)
-        clip_play_rt(rt, &c, clip, first, tick_after(rt, &c, pos->grid_to) - 1);
+    // stopped, grid_to is the beat it stands at
+    rt->tick = play_tick_rt(rt, &c, clip, pos->grid_to);
+}
+
+// main reads the fields only between two even play_seq values that agree
+static void play_publish_rt(SEQ_TRACK_RT *rt) {
+    unsigned int seq = atomic_load(&rt->play_seq);
+    atomic_store(&rt->play_seq, seq + 1);
+    atomic_store(&rt->play_clip, rt->clip_uid);
+    atomic_store(&rt->play_tick, rt->tick);
+    if (rt->queued.kind == SEQ_REQ_NONE)
+        atomic_store(&rt->play_done, rt->reqs_taken);
+    atomic_store(&rt->play_seq, seq + 2);
 }
 
 // GRAPH_PROCESS_FN
@@ -1308,6 +1458,7 @@ static bool track_process_rt(void *arg, NFRAMES_T nframes) {
         return true;
     }
     track_cycle_rt(rt, plan, out);
+    play_publish_rt(rt);
     if (rt->clip_uid == 0 && rt->queued.kind == SEQ_REQ_NONE &&
         rt->sounding == 0)
         atomic_store(&rt->idle_at, rt->reqs_taken);
@@ -1357,6 +1508,7 @@ static int track_request(SEQ_TRACK *track, SeqReqKind kind, uint32_t uid) {
     if (ring_buffer_write(track->rt->reqs, &req, sizeof(req)) != 1)
         return -1;
     track->rt->reqs_sent++;
+    track->rt->req_last = req;
     return 0;
 }
 

@@ -11,8 +11,10 @@
 // whose uid it holds. uids are unique program-wide and never reused. Knows no
 // backend. Every function here is [main-thread]; a track node's process reads
 // only what seq_update hands it, the track's params and the transport.
-// A track plays one clip at a time, looping from its anchor beat while the
-// transport rolls, as note on / off on the track's channel
+// A track plays one clip at a time from its anchor beat while the transport
+// rolls, as note on / off on the track's channel: looping, or once when the
+// clip's Loop is off - at its length the track stops itself. Loop turned off
+// while it plays: the pass under way is the last
 
 typedef struct _sequencer SEQUENCER;
 
@@ -86,9 +88,10 @@ typedef struct {
 } SEQ_EVENTS_ITER;
 
 // seq_clip_play_state's flags. PLAYING and QUEUED: it starts again at the
-// next boundary
+// next boundary. STOPPING: a Stop ends it there
 #define SEQ_CLIP_PLAYING (1u << 0)
 #define SEQ_CLIP_QUEUED (1u << 1)
+#define SEQ_CLIP_STOPPING (1u << 2)
 
 // a track's node goes on graph, owned by (track_tag, the track's uid), and
 // follows transport. NULL on failure
@@ -143,7 +146,7 @@ bool seq_track_resolve(void *handle, SEQUENCER **out_seq, int *out_track_id);
 
 // a new empty clip at the end of the track's, "Clip_N" as for a track's name
 // among the track's clips. Its params: Length in bars of its meter,
-// Meter_Num, Meter_Den. Returns its uid, 0 on failure
+// Meter_Num, Meter_Den, Loop (on). Returns its uid, 0 on failure
 uint32_t seq_clip_add(SEQUENCER *seq, int track_id, uint32_t num);
 // -1 on error
 int seq_clip_remove(SEQUENCER *seq, int clip_id);
@@ -168,8 +171,9 @@ bool seq_clip_resolve(void *handle, SEQUENCER **out_seq, int *out_clip_id);
 // the clip's length in ticks, from its params as they are now. Events past
 // it are kept. 0 on error
 uint32_t seq_clip_ticks(SEQUENCER *seq, int clip_id);
-// SEQ_CLIP_PLAYING / SEQ_CLIP_QUEUED, *out_tick the clip tick while it plays
-// (0 otherwise). 0 on error
+// SEQ_CLIP_PLAYING / _QUEUED / _STOPPING as of the process's last cycle and
+// the requests since, *out_tick the clip tick that cycle reached while it
+// plays (0 otherwise, and for a one-shot waiting for its start). 0 on error
 uint32_t seq_clip_play_state(SEQUENCER *seq, int clip_id, uint32_t *out_tick);
 
 // A clip's events, sorted by start then id. After every edit a NOTE ends at

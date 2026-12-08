@@ -49,9 +49,10 @@ typedef struct {
 } DataSeqEdit;
 
 // DataSeqPlayhead.flags. PLAYING and QUEUED: it starts again at the next
-// boundary
+// boundary. STOPPING: a Stop ends it there
 #define DATA_SEQ_PLAYING (1u << 0)
 #define DATA_SEQ_QUEUED (1u << 1)
+#define DATA_SEQ_STOPPING (1u << 2)
 
 typedef struct {
     // the clip tick while PLAYING, else 0
