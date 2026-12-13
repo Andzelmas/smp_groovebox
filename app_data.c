@@ -1689,6 +1689,7 @@ _Static_assert(DATA_SEQ_PLAYING == SEQ_CLIP_PLAYING &&
                    DATA_SEQ_QUEUED == SEQ_CLIP_QUEUED &&
                    DATA_SEQ_STOPPING == SEQ_CLIP_STOPPING,
                "play flags");
+_Static_assert(DATA_SEQ_LANES == SEQ_LANES, "lanes");
 
 static DataSeqEvent seq_event_to_data(const SEQ_EVENT *ev) {
     return (DataSeqEvent){
@@ -1698,6 +1699,7 @@ static DataSeqEvent seq_event_to_data(const SEQ_EVENT *ev) {
         .kind = ev->kind,
         .number = ev->number,
         .value = ev->value,
+        .lane = ev->lane,
     };
 }
 static SEQ_EVENT seq_event_from_data(const DataSeqEvent *ev) {
@@ -1708,6 +1710,7 @@ static SEQ_EVENT seq_event_from_data(const DataSeqEvent *ev) {
         .kind = ev->kind,
         .number = ev->number,
         .value = ev->value,
+        .lane = ev->lane,
     };
 }
 static size_t cx_clip_seq_query(void *user_data, uint32_t from, uint32_t to,
@@ -1766,6 +1769,8 @@ static bool cx_clip_playhead(void *user_data, DataSeqPlayhead *out) {
     if (!out || !seq_clip_resolve(user_data, &seq, &clip))
         return false;
     out->flags = seq_clip_play_state(seq, clip, &out->tick);
+    out->length = seq_clip_ticks(seq, clip);
+    seq_clip_meter(seq, clip, &out->bar, &out->beat);
     return true;
 }
 static const DataOps cx_clip_ops = {

@@ -582,3 +582,357 @@ bool ui_nav_list_session_toggle_linked(UI_NAV_LIST_SESSION *session){
     session->filters[1].linked_only = !session->filters[1].linked_only;
     return true;
 }
+
+#define UI_NAV_NOTE_KINDS DATA_SEQ_KIND_BIT(DATA_SEQ_NOTE)
+#define UI_NAV_PITCH_MAX 127
+
+// a length 0 counts as 1
+static uint32_t ui_nav_note_length(const DataSeqEvent *ev){
+    return ev->length ? ev->length : 1;
+}
+
+// one past the last tick ev sounds
+static uint64_t ui_nav_note_end(const DataSeqEvent *ev){
+    return (uint64_t)ev->start + ui_nav_note_length(ev);
+}
+
+void ui_nav_note_iter_init(UI_NAV_NOTE_ITER *it, UI_LAYER *ui_layer, ContextId clip,
+                           uint32_t from, uint32_t to){
+    if(!it)
+        return;
+    it->ui_layer = ui_layer;
+    it->clip = clip;
+    it->to = to;
+    it->page_from = from < to ? from : to;
+    it->span = to - it->page_from;
+    it->last_start = 0;
+    it->last_id = 0;
+    it->count = 0;
+    it->at = 0;
+}
+
+// read the next page. false when none is left. A full page holds the first
+// notes in order: the next starts at the last one read, spanning the ticks
+// this one filled
+static bool ui_nav_note_iter_page(UI_NAV_NOTE_ITER *it){
+    uint32_t from = it->page_from;
+    if(from >= it->to)
+        return false;
+    uint32_t to = it->to - from > it->span ? from + it->span : it->to;
+    size_t total = ui_layer_context_seq_query(it->ui_layer, it->clip, from, to,
+                                              UI_NAV_NOTE_KINDS, it->page, UI_NAV_NOTE_PAGE);
+    it->at = 0;
+    if(total <= UI_NAV_NOTE_PAGE){
+        it->count = total;
+        it->page_from = to;
+        if(total < UI_NAV_NOTE_PAGE / 2 && it->span <= UINT32_MAX / 2)
+            it->span *= 2;
+        return true;
+    }
+    it->count = UI_NAV_NOTE_PAGE;
+    uint32_t last_start = it->page[UI_NAV_NOTE_PAGE - 1].start;
+    if(last_start > from){
+        it->page_from = last_start;
+        it->span = last_start - from;
+    } else {
+        // more notes overlap from than the store lets: the rest are skipped
+        it->page_from = from + 1;
+        it->span = 1;
+    }
+    return true;
+}
+
+const DataSeqEvent *ui_nav_note_iter_next(UI_NAV_NOTE_ITER *it){
+    if(!it)
+        return NULL;
+    for(;;){
+        while(it->at < it->count){
+            const DataSeqEvent *ev = &it->page[it->at++];
+            // a page starts with notes an earlier one gave
+            if(ev->start < it->last_start ||
+               (ev->start == it->last_start && ev->id <= it->last_id))
+                continue;
+            it->last_start = ev->start;
+            it->last_id = ev->id;
+            return ev;
+        }
+        if(!ui_nav_note_iter_page(it))
+            return NULL;
+    }
+}
+
+static uint32_t ui_nav_note_window_step(const UI_NAV_NOTE_WINDOW *window){
+    return window->step ? window->step : 1;
+}
+
+uint32_t ui_nav_note_window_end(const UI_NAV_NOTE_WINDOW *window){
+    uint64_t end = window->first + (uint64_t)window->rows * ui_nav_note_window_step(window);
+    return end < UINT32_MAX ? (uint32_t)end : UINT32_MAX;
+}
+
+bool ui_nav_note_window_row(const UI_NAV_NOTE_WINDOW *window, uint32_t tick,
+                            uint32_t *out_row, uint32_t *out_offset){
+    if(tick < window->first || tick >= ui_nav_note_window_end(window))
+        return false;
+    uint32_t step = ui_nav_note_window_step(window);
+    if(out_row)
+        *out_row = (tick - window->first) / step;
+    if(out_offset)
+        *out_offset = (tick - window->first) % step;
+    return true;
+}
+
+void ui_nav_note_window_show(UI_NAV_NOTE_WINDOW *window, uint32_t tick, uint16_t pitch){
+    uint32_t step = ui_nav_note_window_step(window);
+    uint32_t row_tick = tick - tick % step;
+    window->first -= window->first % step;
+    if(row_tick < window->first)
+        window->first = row_tick;
+    else if(window->rows > 0 && row_tick >= ui_nav_note_window_end(window))
+        window->first = row_tick - (uint32_t)((uint64_t)(window->rows - 1) * step);
+
+    if(window->high > UI_NAV_PITCH_MAX)
+        window->high = UI_NAV_PITCH_MAX;
+    if(window->low > window->high)
+        window->low = window->high;
+    if(pitch > UI_NAV_PITCH_MAX)
+        pitch = UI_NAV_PITCH_MAX;
+    uint16_t size = window->high - window->low;
+    if(pitch < window->low){
+        window->low = pitch;
+        window->high = pitch + size;
+    } else if(pitch > window->high){
+        window->high = pitch;
+        window->low = pitch - size;
+    }
+}
+
+static bool ui_nav_note_window_shows(const UI_NAV_NOTE_WINDOW *window, const DataSeqEvent *ev){
+    uint32_t end = ui_nav_note_window_end(window);
+    return window->first < end && ev->start < end && ui_nav_note_end(ev) > window->first &&
+           ev->number >= window->low && ev->number <= window->high;
+}
+
+size_t ui_nav_note_window_notes(UI_LAYER *ui_layer, ContextId clip,
+                                const UI_NAV_NOTE_WINDOW *window, DataSeqEvent *out,
+                                size_t cap){
+    if(!window || (cap > 0 && !out))
+        return 0;
+    UI_NAV_NOTE_ITER it;
+    ui_nav_note_iter_init(&it, ui_layer, clip, window->first, ui_nav_note_window_end(window));
+    size_t total = 0;
+    for(const DataSeqEvent *ev; (ev = ui_nav_note_iter_next(&it));){
+        if(!ui_nav_note_window_shows(window, ev))
+            continue;
+        if(total < cap)
+            out[total] = *ev;
+        total++;
+    }
+    return total;
+}
+
+// where each lane's last note ends, fed notes in order
+typedef struct {
+    uint64_t end[DATA_SEQ_LANES];
+} UI_NAV_LANES;
+
+static uint16_t ui_nav_lane_take(UI_NAV_LANES *lanes, const DataSeqEvent *ev){
+    uint16_t lane = ev->lane < DATA_SEQ_LANES ? ev->lane : DATA_SEQ_LANES - 1;
+    if(lanes->end[lane] > ev->start){
+        // none is free only when more notes overlap than the store lets
+        for(uint16_t i = 0; i < DATA_SEQ_LANES; i++){
+            if(lanes->end[i] <= ev->start){
+                lane = i;
+                break;
+            }
+        }
+    }
+    lanes->end[lane] = ui_nav_note_end(ev);
+    return lane;
+}
+
+size_t ui_nav_note_lanes(UI_LAYER *ui_layer, ContextId clip, const UI_NAV_NOTE_WINDOW *window,
+                         UI_NAV_NOTE_LANE *out, size_t cap){
+    if(!window || (cap > 0 && !out))
+        return 0;
+    UI_NAV_LANES lanes = {0};
+    UI_NAV_NOTE_ITER it;
+    ui_nav_note_iter_init(&it, ui_layer, clip, 0, ui_nav_note_window_end(window));
+    size_t total = 0;
+    for(const DataSeqEvent *ev; (ev = ui_nav_note_iter_next(&it));){
+        uint16_t lane = ui_nav_lane_take(&lanes, ev);
+        if(!ui_nav_note_window_shows(window, ev))
+            continue;
+        if(total < cap)
+            out[total] = (UI_NAV_NOTE_LANE){*ev, lane};
+        total++;
+    }
+    return total;
+}
+
+bool ui_nav_note_cursor_follow(UI_LAYER *ui_layer, ContextId clip, UI_NAV_NOTE_CURSOR *cursor){
+    if(!cursor || cursor->id == 0)
+        return false;
+    UI_NAV_LANES lanes = {0};
+    UI_NAV_NOTE_ITER it;
+    ui_nav_note_iter_init(&it, ui_layer, clip, 0, UINT32_MAX);
+    for(const DataSeqEvent *ev; (ev = ui_nav_note_iter_next(&it));){
+        uint16_t lane = ui_nav_lane_take(&lanes, ev);
+        if(ev->id != cursor->id)
+            continue;
+        cursor->tick = ev->start;
+        cursor->pitch = ev->number;
+        cursor->lane = lane;
+        return true;
+    }
+    cursor->id = 0;
+    return false;
+}
+
+static int ui_nav_edit_id_cmp(const void *a, const void *b){
+    uint32_t x = ((const DataSeqEdit *)a)->event.id;
+    uint32_t y = ((const DataSeqEdit *)b)->event.id;
+    return (x > y) - (x < y);
+}
+
+static int ui_nav_edit_place_cmp(const void *a, const void *b){
+    const DataSeqEvent *x = &((const DataSeqEdit *)a)->event;
+    const DataSeqEvent *y = &((const DataSeqEdit *)b)->event;
+    if(x->start != y->start)
+        return x->start < y->start ? -1 : 1;
+    return (x->number > y->number) - (x->number < y->number);
+}
+
+static DataSeqEdit *ui_nav_edit_find(DataSeqEdit *edits, size_t count, const DataSeqEvent *ev,
+                                     int (*cmp)(const void *, const void *)){
+    DataSeqEdit key = {.event = *ev};
+    return count ? bsearch(&key, edits, count, sizeof(DataSeqEdit), cmp) : NULL;
+}
+
+// the least and greatest of some values
+typedef struct {
+    uint32_t min;
+    uint32_t max;
+} UI_NAV_SPAN;
+
+static void ui_nav_span_add(UI_NAV_SPAN *span, uint32_t v){
+    if(v < span->min)
+        span->min = v;
+    if(v > span->max)
+        span->max = v;
+}
+
+// v limited to [lo, hi], lo <= 0 <= hi
+static int64_t ui_nav_clamp(int64_t v, int64_t lo, int64_t hi){
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
+// how far values from min to max (max <= top) may move and stay within [0, top]
+static int64_t ui_nav_shift_limit(int64_t want, int64_t min, int64_t max, int64_t top){
+    return ui_nav_clamp(want, -min, top - max);
+}
+
+// the selected notes found in the clip starting before ticks, sorted by id,
+// once each. edits[i].op is REMOVE until its note is found
+static size_t ui_nav_notes_read(UI_LAYER *ui_layer, ContextId clip, const uint32_t *ids,
+                                size_t count, uint32_t ticks, DataSeqEdit *edits){
+    for(size_t i = 0; i < count; i++)
+        edits[i] = (DataSeqEdit){.op = DATA_SEQ_EDIT_REMOVE, .event.id = ids[i]};
+    qsort(edits, count, sizeof(DataSeqEdit), ui_nav_edit_id_cmp);
+    UI_NAV_NOTE_ITER it;
+    ui_nav_note_iter_init(&it, ui_layer, clip, 0, ticks);
+    for(const DataSeqEvent *ev; (ev = ui_nav_note_iter_next(&it));){
+        DataSeqEdit *edit = ui_nav_edit_find(edits, count, ev, ui_nav_edit_id_cmp);
+        if(edit)
+            *edit = (DataSeqEdit){DATA_SEQ_EDIT_SET, *ev};
+    }
+    // the clip gives a note once, so one of an id's copies is found
+    size_t found = 0;
+    for(size_t i = 0; i < count; i++){
+        if(edits[i].op == DATA_SEQ_EDIT_SET)
+            edits[found++] = edits[i];
+    }
+    return found;
+}
+
+// REMOVEs after the n moved notes for the notes outside them at their new
+// start and pitch. Returns how many
+static size_t ui_nav_notes_replaced(UI_LAYER *ui_layer, ContextId clip, DataSeqEdit *edits,
+                                    size_t n){
+    DataSeqEdit *places = edits + n;
+    for(size_t i = 0; i < n; i++)
+        places[i] = edits[i];
+    qsort(places, n, sizeof(DataSeqEdit), ui_nav_edit_place_cmp);
+    UI_NAV_NOTE_ITER it;
+    ui_nav_note_iter_init(&it, ui_layer, clip, 0, UINT32_MAX);
+    for(const DataSeqEvent *ev; (ev = ui_nav_note_iter_next(&it));){
+        if(ui_nav_edit_find(edits, n, ev, ui_nav_edit_id_cmp))
+            continue;
+        // one note at most has a place
+        DataSeqEdit *place = ui_nav_edit_find(places, n, ev, ui_nav_edit_place_cmp);
+        if(place){
+            place->op = DATA_SEQ_EDIT_REMOVE;
+            place->event.id = ev->id;
+        }
+    }
+    size_t removes = 0;
+    for(size_t i = 0; i < n; i++){
+        if(places[i].op == DATA_SEQ_EDIT_REMOVE)
+            places[removes++] = places[i];
+    }
+    return removes;
+}
+
+DataActionResult ui_nav_notes_shift(UI_LAYER *ui_layer, ContextId clip, const uint32_t *ids,
+                                    size_t count, UI_NAV_NOTE_SHIFT *shift, DataSeqEdit *edits){
+    if(!shift)
+        return DATA_ACTION_ERR_INVALID;
+    UI_NAV_NOTE_SHIFT want = *shift;
+    *shift = (UI_NAV_NOTE_SHIFT){0};
+    if((count > 0 && (!ids || !edits)) || !ui_layer_context_valid(ui_layer, clip))
+        return DATA_ACTION_ERR_INVALID;
+    DataSeqPlayhead playhead;
+    uint32_t ticks = ui_layer_context_playhead(ui_layer, clip, &playhead) && playhead.length
+                         ? playhead.length
+                         : UINT32_MAX;
+    size_t n = count ? ui_nav_notes_read(ui_layer, clip, ids, count, ticks, edits) : 0;
+    if(n == 0)
+        return DATA_ACTION_OK;
+
+    UI_NAV_SPAN starts = {UINT32_MAX, 0};
+    UI_NAV_SPAN lengths = starts;
+    UI_NAV_SPAN pitches = starts;
+    UI_NAV_SPAN lanes = starts;
+    for(size_t i = 0; i < n; i++){
+        const DataSeqEvent *ev = &edits[i].event;
+        ui_nav_span_add(&starts, ev->start);
+        ui_nav_span_add(&lengths, ui_nav_note_length(ev));
+        ui_nav_span_add(&pitches, ev->number);
+        ui_nav_span_add(&lanes, ev->lane);
+    }
+    UI_NAV_NOTE_SHIFT applied = {
+        .ticks = ui_nav_shift_limit(want.ticks, starts.min, starts.max, (int64_t)ticks - 1),
+        // lengths stay at least 1
+        .length = ui_nav_shift_limit(want.length, lengths.min - 1, lengths.max, UINT32_MAX),
+        .pitch = (int32_t)ui_nav_shift_limit(want.pitch, pitches.min, pitches.max,
+                                             UI_NAV_PITCH_MAX),
+        .lane = (int32_t)ui_nav_shift_limit(want.lane, lanes.min, lanes.max,
+                                            DATA_SEQ_LANES - 1),
+    };
+    if(!applied.ticks && !applied.length && !applied.pitch && !applied.lane)
+        return DATA_ACTION_OK;
+    for(size_t i = 0; i < n; i++){
+        DataSeqEvent *ev = &edits[i].event;
+        ev->start = (uint32_t)(ev->start + applied.ticks);
+        if(applied.length)
+            ev->length = (uint32_t)(ui_nav_note_length(ev) + applied.length);
+        ev->number = (uint16_t)(ev->number + applied.pitch);
+        ev->lane = (uint16_t)(ev->lane + applied.lane);
+    }
+    size_t removes = applied.ticks || applied.pitch ? ui_nav_notes_replaced(ui_layer, clip, edits, n)
+                                                    : 0;
+    DataActionResult result = ui_layer_context_seq_edit(ui_layer, clip, edits, n + removes);
+    if(result == DATA_ACTION_OK)
+        *shift = applied;
+    return result;
+}

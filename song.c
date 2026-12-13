@@ -41,8 +41,10 @@
 #define SONG_PLUGIN_CLAP "clap"
 // dated names a save without a path tries
 #define SONG_DATED_TRIES 100
-// a note in a clip's "notes": start, length, pitch, velocity
-#define SONG_NOTE_FIELDS 4
+// a note in a clip's "notes": start, length, pitch, velocity, then its lane
+// when that is not 0
+#define SONG_NOTE_FIELDS 5
+#define SONG_NOTE_FIELDS_MIN 4
 
 struct _song {
     SONG_MODULES m;
@@ -547,7 +549,7 @@ static JSON_VAL *song_samples_write(const SONG *song, JSON_DOC *doc) {
     return samples;
 }
 
-// a clip's notes in order, each [start, length, pitch, velocity]
+// a clip's notes in order, each [start, length, pitch, velocity(, lane)]
 static JSON_VAL *song_notes_write(JSON_DOC *doc, SEQUENCER *seq, int clip) {
     JSON_VAL *notes = json_new_array(doc);
     SEQ_EVENTS_ITER it;
@@ -560,6 +562,8 @@ static JSON_VAL *song_notes_write(JSON_DOC *doc, SEQUENCER *seq, int clip) {
         json_arr_push(note, json_new_int(doc, ev->length));
         json_arr_push(note, json_new_int(doc, ev->number));
         json_arr_push(note, json_new_int(doc, ev->value));
+        if (ev->lane != 0)
+            json_arr_push(note, json_new_int(doc, ev->lane));
         json_arr_push(notes, note);
     }
     return notes;
@@ -1045,20 +1049,20 @@ static void song_notes_load(SEQUENCER *seq, int clip, const JSON_VAL *notes,
         return;
     }
     // what the fields can hold, the sequencer clamps to a note's ranges
-    static const int64_t lo[SONG_NOTE_FIELDS] = {0, 0, 0, INT32_MIN};
-    static const int64_t hi[SONG_NOTE_FIELDS] = {UINT32_MAX, UINT32_MAX,
-                                                 UINT16_MAX, INT32_MAX};
+    static const int64_t lo[SONG_NOTE_FIELDS] = {0, 0, 0, INT32_MIN, 0};
+    static const int64_t hi[SONG_NOTE_FIELDS] = {
+        UINT32_MAX, UINT32_MAX, UINT16_MAX, INT32_MAX, UINT16_MAX};
     size_t n = 0;
     for (size_t i = 0; i < count; i++) {
         const JSON_VAL *note = json_at(notes, i);
-        int64_t v[SONG_NOTE_FIELDS];
-        bool ok = json_type(note) == JSON_ARRAY &&
-                  json_count(note) == SONG_NOTE_FIELDS;
-        for (size_t f = 0; ok && f < SONG_NOTE_FIELDS; f++)
+        int64_t v[SONG_NOTE_FIELDS] = {0};
+        size_t fields = json_type(note) == JSON_ARRAY ? json_count(note) : 0;
+        bool ok = fields >= SONG_NOTE_FIELDS_MIN && fields <= SONG_NOTE_FIELDS;
+        for (size_t f = 0; ok && f < fields; f++)
             ok = json_as_int(json_at(note, f), lo[f], hi[f], &v[f]);
         if (!ok) {
             log_append_logfile("song: %s:%u: %s has a note that is not [start, "
-                               "length, pitch, velocity], skipped\n",
+                               "length, pitch, velocity(, lane)], skipped\n",
                                file, json_line(note), where);
             continue;
         }
@@ -1068,7 +1072,8 @@ static void song_notes_load(SEQUENCER *seq, int clip, const JSON_VAL *notes,
                       .length = (uint32_t)v[1],
                       .kind = SEQ_EVENT_NOTE,
                       .number = (uint16_t)v[2],
-                      .value = (int32_t)v[3]},
+                      .value = (int32_t)v[3],
+                      .lane = (uint16_t)v[4]},
         };
     }
     if (seq_events_edit(seq, clip, edits, n, false) != SEQ_EVENTS_OK)

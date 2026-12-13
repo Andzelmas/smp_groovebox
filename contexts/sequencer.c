@@ -448,10 +448,17 @@ static uint32_t clip_param(const SEQ_CLIP *clip, int which) {
 }
 
 // the params keep every value in range
+static uint32_t clip_beat(const SEQ_CLIP *clip) {
+    return SEQ_TICKS_WHOLE /
+           meter_dens[clip_param(clip, SEQ_CLIP_PARAM_METER_DEN)];
+}
+
+static uint32_t clip_bar(const SEQ_CLIP *clip) {
+    return clip_param(clip, SEQ_CLIP_PARAM_METER_NUM) * clip_beat(clip);
+}
+
 static uint32_t clip_ticks(const SEQ_CLIP *clip) {
-    uint32_t den = meter_dens[clip_param(clip, SEQ_CLIP_PARAM_METER_DEN)];
-    return clip_param(clip, SEQ_CLIP_PARAM_LENGTH) *
-           clip_param(clip, SEQ_CLIP_PARAM_METER_NUM) * (SEQ_TICKS_WHOLE / den);
+    return clip_param(clip, SEQ_CLIP_PARAM_LENGTH) * clip_bar(clip);
 }
 
 static void compiled_release(SEQ_COMPILED *compiled) {
@@ -805,6 +812,16 @@ uint32_t seq_clip_ticks(SEQUENCER *seq, int clip_id) {
     return clip ? clip_ticks(clip) : 0;
 }
 
+bool seq_clip_meter(SEQUENCER *seq, int clip_id, uint32_t *out_bar,
+                    uint32_t *out_beat) {
+    SEQ_CLIP *clip = clip_get(seq, clip_id);
+    if (!clip || !out_bar || !out_beat)
+        return false;
+    *out_bar = clip_bar(clip);
+    *out_beat = clip_beat(clip);
+    return true;
+}
+
 // the process's last SEQ_PLAY. A read its writes tore is tried again, then
 // the last whole one stays
 static SEQ_PLAY track_play(SEQ_TRACK_RT *rt) {
@@ -871,7 +888,8 @@ static int id_at_cmp(const void *a, const void *b) {
 
 static bool event_same(const SEQ_EVENT *a, const SEQ_EVENT *b) {
     return a->id == b->id && a->start == b->start && a->length == b->length &&
-           a->kind == b->kind && a->number == b->number && a->value == b->value;
+           a->kind == b->kind && a->number == b->number &&
+           a->value == b->value && a->lane == b->lane;
 }
 
 static uint32_t event_span(const SEQ_EVENT *ev) {
@@ -938,11 +956,13 @@ size_t seq_events_query(SEQUENCER *seq, int clip_id, uint32_t from,
     return total;
 }
 
-// pitch and velocity into range, start and length into the clip unless they
-// are was's. A start past the end (a kept event's) leaves 1 tick of room
+// pitch, velocity and lane into range, start and length into the clip unless
+// they are was's. A start past the end (a kept event's) leaves 1 tick of room
 static void note_clamp(SEQ_EVENT *ev, const SEQ_EVENT *was, uint32_t ticks) {
     if (ev->number > SEQ_NOTE_MAX)
         ev->number = SEQ_NOTE_MAX;
+    if (ev->lane >= SEQ_LANES)
+        ev->lane = SEQ_LANES - 1;
     if (ev->value < 1)
         ev->value = 1;
     else if (ev->value > SEQ_NOTE_MAX)

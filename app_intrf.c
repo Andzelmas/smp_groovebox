@@ -695,8 +695,7 @@ bool nav_cx_playhead(APP_INTRF *app_intrf, ContextId context,
                      DataSeqPlayhead *out) {
     if (!out)
         return false;
-    out->tick = 0;
-    out->flags = 0;
+    *out = (DataSeqPlayhead){0};
     if (!app_intrf || context == CONTEXT_ID_NULL)
         return false;
     CX *cx = ht_get(app_intrf->cx_hashtable, context);

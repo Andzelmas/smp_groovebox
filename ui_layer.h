@@ -167,8 +167,8 @@ size_t ui_layer_context_seq_query(UI_LAYER *ui_layer, ContextId context,
 DataActionResult ui_layer_context_seq_edit(UI_LAYER *ui_layer,
                                            ContextId context,
                                            DataSeqEdit *edits, size_t count);
-// where the context plays - poll it per frame. false (*out zeroed) for a
-// context without one
+// where the context plays, its length and meter - poll it per frame. false
+// (*out zeroed) for a context without one
 bool ui_layer_context_playhead(UI_LAYER *ui_layer, ContextId context,
                                DataSeqPlayhead *out);
 

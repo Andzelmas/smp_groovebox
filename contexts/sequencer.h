@@ -42,9 +42,13 @@ typedef enum {
 #define SEQ_KIND_BIT(kind) (1u << (kind))
 #define SEQ_KINDS_ALL ((1u << SEQ_EVENT_KIND_COUNT) - 1)
 
+// lanes an event can prefer
+#define SEQ_LANES 128
+
 // one event of a clip, start and length in ticks. id: unique program-wide,
 // never reused, 0 = none. NOTE: number = pitch 0-127, value = velocity 1-127,
-// length = duration of at least 1
+// length = duration of at least 1. lane: the lane a view prefers to show it
+// in, below SEQ_LANES - kept, never played
 typedef struct {
     uint32_t id;
     uint32_t start;
@@ -52,6 +56,7 @@ typedef struct {
     uint16_t kind;
     uint16_t number;
     int32_t value;
+    uint16_t lane;
 } SEQ_EVENT;
 
 typedef enum {
@@ -170,6 +175,10 @@ bool seq_clip_resolve(void *handle, SEQUENCER **out_seq, int *out_clip_id);
 // the clip's length in ticks, from its params as they are now. Events past
 // it are kept. 0 on error
 uint32_t seq_clip_ticks(SEQUENCER *seq, int clip_id);
+// the ticks of a bar and of a beat of the clip's meter. false (outs
+// untouched) on error
+bool seq_clip_meter(SEQUENCER *seq, int clip_id, uint32_t *out_bar,
+                    uint32_t *out_beat);
 // SEQ_CLIP_PLAYING / _QUEUED / _STOPPING as of the process's last cycle and
 // the requests since, *out_tick the clip tick that cycle reached while it
 // plays (0 otherwise, and for a one-shot waiting for its start). 0 on error
@@ -191,8 +200,8 @@ size_t seq_events_query(SEQUENCER *seq, int clip_id, uint32_t from,
                         uint32_t to, uint32_t kinds, SEQ_EVENT *out,
                         size_t cap);
 // applies the edits in order, all or none. REMOVE and SET name events the
-// clip had before the call. Only NOTE is accepted. Pitch and velocity are
-// clamped to their ranges. clamp_to_clip: an INSERT's start and length to the
+// clip had before the call. Only NOTE is accepted. Pitch, velocity and lane
+// are clamped to their ranges. clamp_to_clip: an INSERT's start and length to the
 // clip's ticks, a SET's only where it changes them; without it they stay past
 // the end, start + length within 32 bits. SEQ_EVENTS_OK sets each INSERT's
 // event.id; on an error nothing changed

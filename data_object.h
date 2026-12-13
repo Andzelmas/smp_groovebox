@@ -234,8 +234,7 @@ static inline bool data_playhead(const DataObject *obj,
                                  DataSeqPlayhead *out) {
     if (!out)
         return false;
-    out->tick = 0;
-    out->flags = 0;
+    *out = (DataSeqPlayhead){0};
     if (!data_obj_has(obj, DATA_CAP_PLAYHEAD) || !obj->ops->playhead)
         return false;
     return obj->ops->playhead(obj->user_data, out);

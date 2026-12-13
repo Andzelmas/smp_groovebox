@@ -309,3 +309,105 @@ bool ui_nav_list_session_next_group(UI_LAYER *ui_layer, UI_NAV_LIST_SESSION *ses
 // show only the targets linked to the picked source, or all of them again.
 // false unless a connect is picking targets
 bool ui_nav_list_session_toggle_linked(UI_NAV_LIST_SESSION *session);
+
+// A clip's notes through ui_layer_context_seq_query / _seq_edit / _playhead
+// (data_seq.h), NOTE events only. Nothing here keeps a note: they are read
+// again on each call, and a note is followed by its id.
+
+// notes a page holds: twice the most that overlap a tick (one per pitch), so
+// at least half are new
+#define UI_NAV_NOTE_PAGE 256
+
+// walks a clip's notes overlapping a tick range in order, reading them a page
+// of queries at a time. Fields are private
+typedef struct _ui_nav_note_iter{
+    UI_LAYER *ui_layer;
+    ContextId clip;
+    uint32_t to;
+    uint32_t page_from;
+    uint32_t span;
+    uint32_t last_start;
+    uint32_t last_id;
+    size_t count;
+    size_t at;
+    DataSeqEvent page[UI_NAV_NOTE_PAGE];
+} UI_NAV_NOTE_ITER;
+
+// the notes overlapping [from, to), as one query would give them
+void ui_nav_note_iter_init(UI_NAV_NOTE_ITER *it, UI_LAYER *ui_layer, ContextId clip,
+                           uint32_t from, uint32_t to);
+// the next note, NULL past the last. Valid until the next call
+const DataSeqEvent *ui_nav_note_iter_next(UI_NAV_NOTE_ITER *it);
+
+// what a note view shows: rows of step ticks from first, pitches low to high
+typedef struct _ui_nav_note_window{
+    uint32_t first;
+    uint32_t step; // 0 counts as 1
+    uint32_t rows;
+    uint16_t low;
+    uint16_t high;
+} UI_NAV_NOTE_WINDOW;
+
+// one past the last tick the rows cover, at most UINT32_MAX
+uint32_t ui_nav_note_window_end(const UI_NAV_NOTE_WINDOW *window);
+
+// the row holding tick, and how far into the row it is. false when no row
+// holds it. Either out may be NULL
+bool ui_nav_note_window_row(const UI_NAV_NOTE_WINDOW *window, uint32_t tick,
+                            uint32_t *out_row, uint32_t *out_offset);
+
+// scroll by whole rows and pitches as little as it takes to show tick and
+// pitch, first onto a multiple of step
+void ui_nav_note_window_show(UI_NAV_NOTE_WINDOW *window, uint32_t tick, uint16_t pitch);
+
+// the clip's notes the window shows, in order: how many, up to cap written
+size_t ui_nav_note_window_notes(UI_LAYER *ui_layer, ContextId clip,
+                                const UI_NAV_NOTE_WINDOW *window, DataSeqEvent *out,
+                                size_t cap);
+
+// a note and the lane it is shown in
+typedef struct _ui_nav_note_lane{
+    DataSeqEvent note;
+    uint16_t lane;
+} UI_NAV_NOTE_LANE;
+
+// the window's notes as ui_nav_note_window_notes, with their lanes. From the
+// clip's first note on, each takes its own lane (DataSeqEvent.lane) when no
+// earlier note sounds there at its start, else the lowest such lane. So
+// scrolling never moves a lane, only an edit does
+size_t ui_nav_note_lanes(UI_LAYER *ui_layer, ContextId clip, const UI_NAV_NOTE_WINDOW *window,
+                         UI_NAV_NOTE_LANE *out, size_t cap);
+
+// a note view's cursor: the row holding tick, in a lane or at a pitch as the
+// view lays notes out, and the note on it
+typedef struct _ui_nav_note_cursor{
+    uint32_t tick;
+    uint16_t pitch;
+    uint16_t lane;
+    uint32_t id; // 0 when on no note
+} UI_NAV_NOTE_CURSOR;
+
+// put the cursor back on its note, wherever an edit moved it: tick, pitch and
+// lane become the note's start, pitch and lane as ui_nav_note_lanes shows it.
+// A note that is gone leaves the cursor where it was, on no note. false when
+// it is on no note
+bool ui_nav_note_cursor_follow(UI_LAYER *ui_layer, ContextId clip, UI_NAV_NOTE_CURSOR *cursor);
+
+// how a selection of notes changes
+typedef struct _ui_nav_note_shift{
+    int64_t ticks;  // added to the starts
+    int64_t length; // to the lengths
+    int32_t pitch;
+    int32_t lane;
+} UI_NAV_NOTE_SHIFT;
+
+// change the clip's notes whose ids are in ids as one batch, all or none. Each
+// part of shift is limited so that every note stays in range and the
+// selection keeps its shape: starts in the clip, lengths at least 1, pitches
+// 0-127, lanes below DATA_SEQ_LANES. shift gets what was applied, all 0 unless
+// the result is OK. A moved note replaces the note outside the selection at
+// its new start and pitch. Skipped: an id the clip does not have, a note
+// starting at or past the clip's end (kept, not played). edits is scratch
+// room for 2 * count
+DataActionResult ui_nav_notes_shift(UI_LAYER *ui_layer, ContextId clip, const uint32_t *ids,
+                                    size_t count, UI_NAV_NOTE_SHIFT *shift, DataSeqEdit *edits);
