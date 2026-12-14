@@ -207,8 +207,9 @@ size_t seq_events_query(SEQUENCER *seq, int clip_id, uint32_t from,
 // clip had before the call. Only NOTE is accepted. Pitch, velocity and lane
 // are clamped to their ranges. clamp_to_clip: an INSERT's start and length to the
 // clip's ticks, a SET's only where it changes them; without it they stay past
-// the end, start + length within 32 bits. SEQ_EVENTS_OK sets each INSERT's
-// event.id; on an error nothing changed
+// the end. Either way start + length stays within 32 bits, a kept length cut
+// to fit. SEQ_EVENTS_OK sets each INSERT's event.id; on an error nothing
+// changed
 SeqEventsResult seq_events_edit(SEQUENCER *seq, int clip_id, SEQ_EDIT *edits,
                                 size_t count, bool clamp_to_clip);
 // moves when an edit changed the clip's events. 0 on error, as for a new clip

@@ -1005,8 +1005,12 @@ static void note_clamp(SEQ_EVENT *ev, const SEQ_EVENT *was, uint32_t ticks) {
         ev->value = SEQ_NOTE_MAX;
     if ((!was || ev->start != was->start) && ev->start >= ticks)
         ev->start = ticks - 1;
-    if (was && ev->length == was->length)
+    if (was && ev->length == was->length) {
+        // a kept length still ends within 32 bits
+        if (ev->length > UINT32_MAX - ev->start)
+            ev->length = UINT32_MAX - ev->start;
         return;
+    }
     uint32_t room = ev->start < ticks ? ticks - ev->start : 1;
     if (ev->length < 1)
         ev->length = 1;
