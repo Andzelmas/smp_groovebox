@@ -228,6 +228,8 @@ UiNavInput ui_nav_action_input(UI_LAYER *ui_layer, const UI_NAV_ACTION *action,
         return UI_NAV_INPUT_TEXT;
     if(arg_count == 1 && specs[0].kind == DATA_ARG_CHOICE)
         return UI_NAV_INPUT_LIST_CHOICE;
+    if(arg_count == 1 && specs[0].kind == DATA_ARG_NUMBER)
+        return UI_NAV_INPUT_NUMBER;
     return UI_NAV_INPUT_UNSUPPORTED;
 }
 
@@ -256,10 +258,13 @@ DataActionResult ui_nav_action_run_adjust(UI_LAYER *ui_layer, const UI_NAV_ACTIO
     return ui_nav_action_req_run(ui_layer, action, &req, out_new);
 }
 
-DataActionResult ui_nav_action_run_set_value(UI_LAYER *ui_layer,
-                                             const UI_NAV_ACTION *action, double value,
-                                             ContextId *out_new){
-    DataActionReq req = {.set_value.value = value};
+DataActionResult ui_nav_action_run_number(UI_LAYER *ui_layer, const UI_NAV_ACTION *action,
+                                          double value, ContextId *out_new){
+    DataActionReq req = {0};
+    if(action && action->action.type == DATA_ACTION_SET_VALUE)
+        req.set_value.value = value;
+    else
+        req.notes.amount = value;
     return ui_nav_action_req_run(ui_layer, action, &req, out_new);
 }
 
@@ -1299,6 +1304,14 @@ DataActionResult ui_nav_note_session_delete(UI_LAYER *ui_layer, UI_NAV_NOTE_SESS
         session->cursor.id = 0;
     }
     return result;
+}
+
+DataActionResult ui_nav_note_session_quantize(UI_LAYER *ui_layer, UI_NAV_NOTE_SESSION *session){
+    UI_NAV_ACTION quantize;
+    if(!session ||
+       !ui_nav_context_action_find(ui_layer, session->clip, DATA_ACTION_QUANTIZE, &quantize))
+        return DATA_ACTION_ERR_INVALID;
+    return ui_nav_action_run_number(ui_layer, &quantize, ui_nav_note_session_steps(session), NULL);
 }
 
 UI_NAV_NOTE_POSITION ui_nav_note_position(const UI_NAV_NOTE_FRAME *frame, uint32_t tick){

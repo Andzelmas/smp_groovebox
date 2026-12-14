@@ -353,14 +353,14 @@ static void helper_action_do_adjust_value_direct(UI_LAYER *ui_layer, ContextId c
                              helper_action_label(&adjust.action), msg, msg_cap);
 }
 
-// set value (of a parameter for example) using user intput
-static void helper_action_do_set_value(UI_LAYER *ui_layer, const UI_NAV_ACTION *chosen,
-                                       const DataArgSpec *spec, const char *label,
-                                       char *msg, size_t msg_cap) {
+// prompt for the action's number (a parameter's value for example), then run it
+static void helper_action_do_number(UI_LAYER *ui_layer, const UI_NAV_ACTION *chosen,
+                                    const DataArgSpec *spec, const char *label, char *msg,
+                                    size_t msg_cap) {
     double value;
     if (!helper_prompt_number(spec, label, false, &value, msg, msg_cap))
         return;
-    helper_action_result_msg(ui_nav_action_run_set_value(ui_layer, chosen, value, NULL),
+    helper_action_result_msg(ui_nav_action_run_number(ui_layer, chosen, value, NULL),
                              label, msg, msg_cap);
 }
 
@@ -692,7 +692,7 @@ static void helper_notes_render(UI_LAYER *ui_layer, const NOTES_VIEW *view, cons
     }
     printf("\nq2w3er5t6y7u i9o0p note  hjkl move  J/K bar  g/G first/last  </> octave\n"
            "[/] steps a beat  -/+ velocity  ,/. length  x delete  f follow\n"
-           "SPACE launch / stop  ESC back\n");
+           "Q quantize to the steps  SPACE launch / stop  ESC back\n");
     printf("\nMessages:\n");
     if (msg[0])
         printf("%s\n", msg);
@@ -772,6 +772,10 @@ static bool helper_notes_key(UI_LAYER *ui_layer, NOTES_VIEW *view, int input, ch
         what = "Delete";
         result = ui_nav_note_session_delete(ui_layer, s);
         break;
+    case 'Q':
+        what = "Quantize";
+        result = ui_nav_note_session_quantize(ui_layer, s);
+        break;
     case ' ':
         helper_notes_launch_stop(ui_layer, view, msg, cap);
         break;
@@ -829,8 +833,7 @@ static bool helper_action_resolve(UI_LAYER *ui_layer, UI_STATE *state,
                                       msg_cap);
         return false;
     case UI_NAV_INPUT_NUMBER:
-        helper_action_do_set_value(ui_layer, chosen, &specs[0], label, msg,
-                                   msg_cap);
+        helper_action_do_number(ui_layer, chosen, &specs[0], label, msg, msg_cap);
         return false;
     case UI_NAV_INPUT_TEXT:
         printf("\n-- %s --\n", label);

@@ -730,6 +730,42 @@ uint32_t seq_clip_add(SEQUENCER *seq, int track_id, uint32_t num) {
     return clip->item.uid;
 }
 
+uint32_t seq_clip_duplicate(SEQUENCER *seq, int clip_id) {
+    SEQ_CLIP *clip = clip_get(seq, clip_id);
+    if (!clip)
+        return 0;
+    size_t n = clip->event_count;
+    if (n > UINT32_MAX - next_event_id)
+        return 0;
+    SEQ_EVENT *events = NULL;
+    if (n > 0) {
+        events = malloc(sizeof(SEQ_EVENT) * n);
+        if (!events)
+            return 0;
+        memcpy(events, clip->events, sizeof(SEQ_EVENT) * n);
+    }
+    uint32_t uid = seq_clip_add(
+        seq, store_find_uid(&seq->tracks, clip->item.parent_uid), 0);
+    SEQ_CLIP *copy = clip_get(seq, seq_clip_find_uid(seq, uid));
+    if (!copy) {
+        free(events);
+        return 0;
+    }
+    for (int i = SEQ_CLIP_PARAM_NONE + 1; i < SEQ_CLIP_PARAM_COUNT; i++)
+        param_set_value(copy->item.params, copy->val[i],
+                        param_get_value(clip->item.params, clip->val[i], 0),
+                        NULL, Operation_SetValue);
+    // new ids in the old order keep it sorted
+    for (size_t i = 0; i < n; i++)
+        events[i].id = ++next_event_id;
+    copy->events = events;
+    copy->event_count = n;
+    copy->event_span = clip->event_span;
+    if (n > 0)
+        copy->events_generation++;
+    return uid;
+}
+
 int seq_clip_remove(SEQUENCER *seq, int clip_id) {
     SEQ_CLIP *clip = clip_get(seq, clip_id);
     if (!clip)
@@ -1121,6 +1157,119 @@ bool seq_events_changed(SEQUENCER *seq, int clip_id) {
         return false;
     clip->events_generation_polled = clip->events_generation;
     return true;
+}
+
+typedef void (*SEQ_NOTE_FN)(SEQ_EVENT *note, const void *arg);
+
+// fn changes each NOTE of the clip, all go as one batch. Unclamped, so a
+// note past the end stays there
+static SeqEventsResult notes_change(SEQUENCER *seq, int clip_id,
+                                    SEQ_NOTE_FN fn, const void *arg) {
+    SEQ_CLIP *clip = clip_get(seq, clip_id);
+    if (!clip)
+        return SEQ_EVENTS_ERR_INVALID;
+    size_t count = 0;
+    for (size_t i = 0; i < clip->event_count; i++)
+        count += clip->events[i].kind == SEQ_EVENT_NOTE;
+    if (count == 0)
+        return SEQ_EVENTS_OK;
+    SEQ_EDIT *edits = malloc(sizeof(SEQ_EDIT) * count);
+    if (!edits)
+        return SEQ_EVENTS_ERR_ALLOC;
+    size_t n = 0;
+    for (size_t i = 0; i < clip->event_count; i++) {
+        if (clip->events[i].kind != SEQ_EVENT_NOTE)
+            continue;
+        edits[n] = (SEQ_EDIT){.op = SEQ_EDIT_SET, .event = clip->events[i]};
+        fn(&edits[n].event, arg);
+        n++;
+    }
+    SeqEventsResult res = seq_events_edit(seq, clip_id, edits, count, false);
+    free(edits);
+    return res;
+}
+
+typedef struct {
+    uint32_t grid;
+    uint32_t ticks;
+} SEQ_QUANTIZE;
+
+static void note_quantize(SEQ_EVENT *note, const void *arg) {
+    const SEQ_QUANTIZE *q = (const SEQ_QUANTIZE *)arg;
+    uint64_t at = ((uint64_t)note->start + q->grid / 2) / q->grid * q->grid;
+    // start + length stays within 32 bits
+    if (at + note->length > UINT32_MAX)
+        at = note->start / q->grid * q->grid;
+    // the clip's end is a step, the next pass's 0
+    if (note->start < q->ticks && at >= q->ticks)
+        at = 0;
+    note->start = (uint32_t)at;
+}
+
+SeqEventsResult seq_events_quantize(SEQUENCER *seq, int clip_id,
+                                    uint32_t steps) {
+    SEQ_CLIP *clip = clip_get(seq, clip_id);
+    if (!clip || steps == 0 || clip_beat(clip) % steps != 0)
+        return SEQ_EVENTS_ERR_INVALID;
+    SEQ_QUANTIZE q = {.grid = clip_beat(clip) / steps,
+                      .ticks = clip_ticks(clip)};
+    return notes_change(seq, clip_id, note_quantize, &q);
+}
+
+static void note_transpose(SEQ_EVENT *note, const void *arg) {
+    note->number = (uint16_t)(note->number + *(const int32_t *)arg);
+}
+
+SeqEventsResult seq_events_transpose(SEQUENCER *seq, int clip_id,
+                                     int32_t semitones) {
+    SEQ_CLIP *clip = clip_get(seq, clip_id);
+    if (!clip)
+        return SEQ_EVENTS_ERR_INVALID;
+    int32_t low = SEQ_NOTE_MAX;
+    int32_t high = 0;
+    for (size_t i = 0; i < clip->event_count; i++) {
+        const SEQ_EVENT *ev = &clip->events[i];
+        if (ev->kind != SEQ_EVENT_NOTE)
+            continue;
+        if (ev->number < low)
+            low = ev->number;
+        if (ev->number > high)
+            high = ev->number;
+    }
+    if (semitones > SEQ_NOTE_MAX - high)
+        semitones = SEQ_NOTE_MAX - high;
+    if (semitones < -low)
+        semitones = -low;
+    if (semitones == 0)
+        return SEQ_EVENTS_OK;
+    return notes_change(seq, clip_id, note_transpose, &semitones);
+}
+
+// the edit keeps it in 1-127, the top here keeps lround in range
+static void note_velocity_scale(SEQ_EVENT *note, const void *arg) {
+    double value = note->value * *(const double *)arg / 100.0;
+    note->value = value >= SEQ_NOTE_MAX ? SEQ_NOTE_MAX : (int32_t)lround(value);
+}
+
+SeqEventsResult seq_events_velocity_scale(SEQUENCER *seq, int clip_id,
+                                          double percent) {
+    if (!(percent >= 0) || isinf(percent))
+        return SEQ_EVENTS_ERR_INVALID;
+    return notes_change(seq, clip_id, note_velocity_scale, &percent);
+}
+
+SeqEventsResult seq_events_clear(SEQUENCER *seq, int clip_id) {
+    SEQ_CLIP *clip = clip_get(seq, clip_id);
+    if (!clip)
+        return SEQ_EVENTS_ERR_INVALID;
+    if (clip->event_count == 0)
+        return SEQ_EVENTS_OK;
+    free(clip->events);
+    clip->events = NULL;
+    clip->event_count = 0;
+    clip->event_span = 0;
+    clip->events_generation++;
+    return SEQ_EVENTS_OK;
 }
 
 // the notes that sound inside the clip as it is now. NULL on failure

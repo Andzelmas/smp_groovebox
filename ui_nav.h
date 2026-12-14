@@ -127,9 +127,9 @@ DataActionResult ui_nav_action_run(UI_LAYER *ui_layer, const UI_NAV_ACTION *acti
                                    ContextId *out_new);
 DataActionResult ui_nav_action_run_adjust(UI_LAYER *ui_layer, const UI_NAV_ACTION *action,
                                           int steps, ContextId *out_new);
-DataActionResult ui_nav_action_run_set_value(UI_LAYER *ui_layer,
-                                             const UI_NAV_ACTION *action, double value,
-                                             ContextId *out_new);
+// value is a DATA_ACTION_SET_VALUE's value, else a notes action's amount
+DataActionResult ui_nav_action_run_number(UI_LAYER *ui_layer, const UI_NAV_ACTION *action,
+                                          double value, ContextId *out_new);
 // text is the name to save under for DATA_ACTION_SAVE, else a path. Borrowed
 // for the call only
 DataActionResult ui_nav_action_run_text(UI_LAYER *ui_layer, const UI_NAV_ACTION *action,
@@ -523,6 +523,10 @@ DataActionResult ui_nav_note_session_length(UI_LAYER *ui_layer, UI_NAV_NOTE_SESS
 
 // remove the note under the cursor. OK on none
 DataActionResult ui_nav_note_session_delete(UI_LAYER *ui_layer, UI_NAV_NOTE_SESSION *session);
+
+// the clip's DATA_ACTION_QUANTIZE to the session's steps a beat. ERR_INVALID
+// when the clip has none
+DataActionResult ui_nav_note_session_quantize(UI_LAYER *ui_layer, UI_NAV_NOTE_SESSION *session);
 
 // a tick's bar, beat and step in the frame's meter and step, each from 1
 typedef struct _ui_nav_note_position{

@@ -152,6 +152,10 @@ bool seq_track_resolve(void *handle, SEQUENCER **out_seq, int *out_track_id);
 // among the track's clips. Its params: Length in bars of its meter,
 // Meter_Num, Meter_Den, Loop (on). Returns its uid, 0 on failure
 uint32_t seq_clip_add(SEQUENCER *seq, int track_id, uint32_t num);
+// a copy of the clip at the end of its track's, named as seq_clip_add names a
+// new one: its params' values and its events with new ids. Returns its uid, 0
+// on failure
+uint32_t seq_clip_duplicate(SEQUENCER *seq, int clip_id);
 // -1 on error
 int seq_clip_remove(SEQUENCER *seq, int clip_id);
 // queues the clip's launch for its track's process, as seq_track_stop: the
@@ -211,3 +215,23 @@ SeqEventsResult seq_events_edit(SEQUENCER *seq, int clip_id, SEQ_EDIT *edits,
 uint32_t seq_events_generation(SEQUENCER *seq, int clip_id);
 // did the generation move since the last call. Check-and-clear
 bool seq_events_changed(SEQUENCER *seq, int clip_id);
+
+// Edits of every NOTE of a clip, those past its end too, as one batch of
+// seq_events_edit: all or none, lanes kept, the edit's rules applied after.
+// SEQ_EVENTS_ERR_INVALID for no clip or an argument out of range
+
+// each start to the nearest step, a tie to the later one, of steps a beat of
+// the clip's meter; the beat must split into whole steps. A note inside the
+// clip that lands on its end goes to 0. Lengths kept
+SeqEventsResult seq_events_quantize(SEQUENCER *seq, int clip_id,
+                                    uint32_t steps);
+// pitches up by semitones (down when negative), limited so that all stay in
+// 0-127
+SeqEventsResult seq_events_transpose(SEQUENCER *seq, int clip_id,
+                                     int32_t semitones);
+// velocities times percent / 100, rounded, kept in 1-127. percent is finite
+// and not negative
+SeqEventsResult seq_events_velocity_scale(SEQUENCER *seq, int clip_id,
+                                          double percent);
+// removes every event, whatever its kind
+SeqEventsResult seq_events_clear(SEQUENCER *seq, int clip_id);

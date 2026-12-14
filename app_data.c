@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <math.h>
 #include <semaphore.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1641,6 +1642,46 @@ static size_t cx_clip_action_list(void *user_data, void *root_user_data,
         };
     if (n < cap)
         out[n++] = (DataAction){
+            .type = DATA_ACTION_QUANTIZE,
+            .label = "Quantize",
+            .tooltip = "Move every note's start to the nearest step",
+            .enabled = true,
+            .style = DATA_ACTION_STYLE_NORMAL,
+        };
+    if (n < cap)
+        out[n++] = (DataAction){
+            .type = DATA_ACTION_TRANSPOSE,
+            .label = "Transpose",
+            .tooltip = "Move every note up or down by semitones",
+            .enabled = true,
+            .style = DATA_ACTION_STYLE_NORMAL,
+        };
+    if (n < cap)
+        out[n++] = (DataAction){
+            .type = DATA_ACTION_VELOCITY_SCALE,
+            .label = "Scale velocity",
+            .tooltip = "Scale every note's velocity by a percent",
+            .enabled = true,
+            .style = DATA_ACTION_STYLE_NORMAL,
+        };
+    if (n < cap)
+        out[n++] = (DataAction){
+            .type = DATA_ACTION_CLEAR,
+            .label = "Clear",
+            .tooltip = "Remove every note of this clip",
+            .enabled = true,
+            .style = DATA_ACTION_STYLE_DANGEROUS,
+        };
+    if (n < cap)
+        out[n++] = (DataAction){
+            .type = DATA_ACTION_DUPLICATE,
+            .label = "Duplicate",
+            .tooltip = "Add a copy of this clip to its track",
+            .enabled = true,
+            .style = DATA_ACTION_STYLE_NORMAL,
+        };
+    if (n < cap)
+        out[n++] = (DataAction){
             .type = DATA_ACTION_REMOVE,
             .label = "Remove",
             .tooltip = "Remove this clip",
@@ -1651,25 +1692,95 @@ static size_t cx_clip_action_list(void *user_data, void *root_user_data,
         out[n++] = app_param_config_reload_action(root_user_data);
     return n;
 }
+static size_t cx_clip_action_args(void *user_data, DataActionType type,
+                                  uint32_t id, DataArgSpec *out, size_t cap) {
+    (void)user_data;
+    (void)id;
+    if (!out || cap < 1)
+        return 0;
+    if (type == DATA_ACTION_QUANTIZE)
+        out[0] = (DataArgSpec){.name = "steps", .label = "Steps a beat"};
+    else if (type == DATA_ACTION_TRANSPOSE)
+        out[0] = (DataArgSpec){.name = "semitones", .label = "Semitones"};
+    else if (type == DATA_ACTION_VELOCITY_SCALE)
+        out[0] = (DataArgSpec){.name = "percent", .label = "Percent"};
+    else
+        return 0;
+    out[0].kind = DATA_ARG_NUMBER;
+    out[0].required = true;
+    out[0].list = DATA_LIST_NONE;
+    return 1;
+}
+static DataActionResult seq_events_result(SeqEventsResult res) {
+    switch (res) {
+    case SEQ_EVENTS_OK:
+        return DATA_ACTION_OK;
+    case SEQ_EVENTS_ERR_ID:
+        return DATA_ACTION_ERR_STALE;
+    case SEQ_EVENTS_ERR_ALLOC:
+        return DATA_ACTION_ERR_DATA;
+    case SEQ_EVENTS_ERR_INVALID:
+        break;
+    }
+    return DATA_ACTION_ERR_INVALID;
+}
+static bool is_whole(double value) {
+    return value == floor(value) && !isinf(value);
+}
+// amount is a QUANTIZE / TRANSPOSE / VELOCITY_SCALE request's
+static SeqEventsResult cx_clip_notes_do(SEQUENCER *seq, int clip,
+                                        DataActionType type, double amount) {
+    if (type == DATA_ACTION_VELOCITY_SCALE)
+        return seq_events_velocity_scale(seq, clip, amount);
+    if (!is_whole(amount))
+        return SEQ_EVENTS_ERR_INVALID;
+    if (type == DATA_ACTION_QUANTIZE)
+        return amount >= 1 && amount <= UINT32_MAX
+                   ? seq_events_quantize(seq, clip, (uint32_t)amount)
+                   : SEQ_EVENTS_ERR_INVALID;
+    // any shift past the pitch range is limited to it
+    if (amount > INT32_MAX)
+        amount = INT32_MAX;
+    else if (amount < INT32_MIN)
+        amount = INT32_MIN;
+    return seq_events_transpose(seq, clip, (int32_t)amount);
+}
 static DataActionResult cx_clip_action_do(void *user_data, void *root_user_data,
                                           const DataActionReq *req,
                                           ContextId *out_new) {
-    (void)out_new;
     SEQUENCER *seq;
     int clip;
     if (!req || !seq_clip_resolve(user_data, &seq, &clip))
         return DATA_ACTION_ERR_INVALID;
-    if (req->type == DATA_ACTION_REFRESH)
+    switch (req->type) {
+    case DATA_ACTION_REFRESH:
         return app_param_config_reload(root_user_data,
                                        seq_clip_params(seq, clip),
                                        PARAM_CONFIG_KIND_SEQ_CLIP, "");
-    if (req->type == DATA_ACTION_LAUNCH)
+    case DATA_ACTION_LAUNCH:
         return seq_clip_launch(seq, clip) == 0 ? DATA_ACTION_OK
                                                : DATA_ACTION_ERR_DATA;
-    if (req->type != DATA_ACTION_REMOVE)
+    case DATA_ACTION_QUANTIZE:
+    case DATA_ACTION_TRANSPOSE:
+    case DATA_ACTION_VELOCITY_SCALE:
+        return seq_events_result(
+            cx_clip_notes_do(seq, clip, req->type, req->notes.amount));
+    case DATA_ACTION_CLEAR:
+        return seq_events_result(seq_events_clear(seq, clip));
+    case DATA_ACTION_DUPLICATE: {
+        uint32_t uid = seq_clip_duplicate(seq, clip);
+        if (uid == 0)
+            return DATA_ACTION_ERR_DATA;
+        if (out_new)
+            *out_new = MAKE_ID(DATA_NS_SEQ_CLIP, uid);
+        return DATA_ACTION_OK;
+    }
+    case DATA_ACTION_REMOVE:
+        return seq_clip_remove(seq, clip) == 0 ? DATA_ACTION_OK
+                                               : DATA_ACTION_ERR_DATA;
+    default:
         return DATA_ACTION_ERR_INVALID;
-    return seq_clip_remove(seq, clip) == 0 ? DATA_ACTION_OK
-                                           : DATA_ACTION_ERR_DATA;
+    }
 }
 
 // the contract's numbers are the sequencer's, so kinds, kind masks, ops and
@@ -1746,17 +1857,7 @@ static DataActionResult cx_clip_seq_edit(void *user_data, DataSeqEdit *edits,
     for (size_t i = 0; i < count; i++)
         edits[i].event.id = copy[i].event.id;
     free(copy);
-    switch (res) {
-    case SEQ_EVENTS_OK:
-        return DATA_ACTION_OK;
-    case SEQ_EVENTS_ERR_ID:
-        return DATA_ACTION_ERR_STALE;
-    case SEQ_EVENTS_ERR_ALLOC:
-        return DATA_ACTION_ERR_DATA;
-    case SEQ_EVENTS_ERR_INVALID:
-        break;
-    }
-    return DATA_ACTION_ERR_INVALID;
+    return seq_events_result(res);
 }
 static bool cx_clip_playhead(void *user_data, DataSeqPlayhead *out) {
     SEQUENCER *seq;
@@ -1776,6 +1877,7 @@ static const DataOps cx_clip_ops = {
     .child_count = cx_clip_child_count,
     .child_at = cx_clip_child_at,
     .action_list = cx_clip_action_list,
+    .action_args = cx_clip_action_args,
     .action_do = cx_clip_action_do,
     .seq_query = cx_clip_seq_query,
     .seq_edit = cx_clip_seq_edit,

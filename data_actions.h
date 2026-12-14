@@ -40,6 +40,11 @@ typedef enum {
                                // path
     DATA_ACTION_LAUNCH,       // start playing the context (a clip)
     DATA_ACTION_STOP,         // stop what the context plays (a track)
+    DATA_ACTION_QUANTIZE,     // move the context's notes onto a grid
+    DATA_ACTION_TRANSPOSE,    // move the context's notes' pitches
+    DATA_ACTION_VELOCITY_SCALE, // scale the context's notes' velocities
+    DATA_ACTION_CLEAR,        // remove what the context holds (a clip's notes)
+    DATA_ACTION_DUPLICATE,    // a copy of the context, out_new
 } DataActionType;
 
 typedef enum {
@@ -140,7 +145,13 @@ typedef struct {
         struct {
             const char *name;
         } save;
+        // QUANTIZE: steps a beat, TRANSPOSE: semitones, VELOCITY_SCALE:
+        // percent
+        struct {
+            double amount;
+        } notes;
         // DATA_ACTION_REMOVE, DATA_ACTION_REFRESH, DATA_ACTION_COMMAND,
-        // DATA_ACTION_LAUNCH, DATA_ACTION_STOP: no payload
+        // DATA_ACTION_LAUNCH, DATA_ACTION_STOP, DATA_ACTION_CLEAR,
+        // DATA_ACTION_DUPLICATE: no payload
     };
 } DataActionReq;
