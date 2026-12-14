@@ -38,6 +38,8 @@ typedef enum {
     DATA_ACTION_SAVE,         // save the context's state under a name
     DATA_ACTION_LOAD,         // replace the context's state with one from a
                                // path
+    DATA_ACTION_LAUNCH,       // start playing the context (a clip)
+    DATA_ACTION_STOP,         // stop what the context plays (a track)
 } DataActionType;
 
 typedef enum {
@@ -138,7 +140,7 @@ typedef struct {
         struct {
             const char *name;
         } save;
-        // DATA_ACTION_REMOVE, DATA_ACTION_REFRESH, DATA_ACTION_COMMAND: no
-        // payload
+        // DATA_ACTION_REMOVE, DATA_ACTION_REFRESH, DATA_ACTION_COMMAND,
+        // DATA_ACTION_LAUNCH, DATA_ACTION_STOP: no payload
     };
 } DataActionReq;

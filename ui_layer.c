@@ -3,11 +3,13 @@
 #include "app_intrf.h"
 #include <stdbool.h>
 #include <stdlib.h>
+#include <string.h>
 
 //UI_STATE_ENTRY* initial size, must be power of two
 #define ENTRIES_INIT_CAPACITY 16
 #define ENTRIES_MAX_LOAD_FACTOR 0.75
 #define ENTRIES_MIN_LOAD_FACTOR 0.10
+#define MEMOS_INIT_CAPACITY 8
 
 typedef enum{
     ENTRY_EMPTY,
@@ -32,10 +34,22 @@ typedef struct _ui_state_entry{
     UiStalePolicy context_policy;
 }UI_STATE_ENTRY;
 
+typedef struct _ui_state_memo{
+    ContextId context;
+    UiPurpose purpose;
+    uint64_t key;
+    void *data;
+    size_t size;
+}UI_STATE_MEMO;
+
 typedef struct _ui_state{
     UI_STATE_ENTRY* entries;
     size_t count;
     size_t capacity;
+
+    UI_STATE_MEMO *memos;
+    size_t memo_count;
+    size_t memo_capacity;
 
     size_t borrow_count;
     // this view's read position in the context layer's change log
@@ -210,6 +224,9 @@ void ui_layer_state_clear(UI_STATE* state){
         state->capacity = 0;
         state->count = 0;
     }
+    for(size_t i = 0; i < state->memo_count; i++)
+        free(state->memos[i].data);
+    free(state->memos);
     free(state);
 }
 
@@ -483,6 +500,94 @@ void ui_layer_nav_target_list_end(UI_STATE *state){
 // TARGET_LIST operations END
 // --------------------------------------------------
 
+// MEMOS
+// --------------------------------------------------
+
+static UI_STATE_MEMO *memo_find(UI_STATE *state, ContextId context, UiPurpose purpose,
+                                uint64_t key){
+    for(size_t i = 0; i < state->memo_count; i++){
+        UI_STATE_MEMO *memo = &state->memos[i];
+        if(memo->context == context && memo->purpose == purpose && memo->key == key)
+            return memo;
+    }
+    return NULL;
+}
+
+static void memo_drop(UI_STATE *state, UI_STATE_MEMO *memo){
+    free(memo->data);
+    *memo = state->memos[--state->memo_count];
+}
+
+// drop every memo whose context is id, or, for CONTEXT_ID_INVALID, every memo
+// whose context is no longer valid
+static void memos_drop_removed(UI_LAYER *ui_layer, UI_STATE *state, ContextId id){
+    for(size_t i = 0; i < state->memo_count; ){
+        UI_STATE_MEMO *memo = &state->memos[i];
+        if(id != CONTEXT_ID_INVALID ? memo->context == id
+                                    : !nav_cx_is_valid(ui_layer->app_intrf, memo->context))
+            memo_drop(state, memo);
+        else
+            i++;
+    }
+}
+
+bool ui_layer_state_memo_set(UI_LAYER *ui_layer, UI_STATE *state, ContextId context,
+                             UiPurpose purpose, uint64_t key, const void *data, size_t size){
+    if(!ui_layer || !state || !data || size == 0 ||
+       !nav_cx_is_valid(ui_layer->app_intrf, context))
+        return false;
+    UI_STATE_MEMO *memo = memo_find(state, context, purpose, key);
+    if(memo && memo->size == size){
+        memcpy(memo->data, data, size);
+        return true;
+    }
+    void *copy = malloc(size);
+    if(!copy)
+        return false;
+    memcpy(copy, data, size);
+    if(memo){
+        free(memo->data);
+        memo->data = copy;
+        memo->size = size;
+        return true;
+    }
+    if(state->memo_count == state->memo_capacity){
+        size_t capacity = state->memo_capacity ? state->memo_capacity * 2 : MEMOS_INIT_CAPACITY;
+        UI_STATE_MEMO *memos = capacity <= SIZE_MAX / sizeof(*memos)
+                                   ? realloc(state->memos, capacity * sizeof(*memos))
+                                   : NULL;
+        if(!memos){
+            free(copy);
+            return false;
+        }
+        state->memos = memos;
+        state->memo_capacity = capacity;
+    }
+    state->memos[state->memo_count++] = (UI_STATE_MEMO){
+        .context = context, .purpose = purpose, .key = key, .data = copy, .size = size};
+    return true;
+}
+
+size_t ui_layer_state_memo_get(UI_STATE *state, ContextId context, UiPurpose purpose,
+                               uint64_t key, void *out, size_t cap){
+    UI_STATE_MEMO *memo = state ? memo_find(state, context, purpose, key) : NULL;
+    if(!memo)
+        return 0;
+    if(out)
+        memcpy(out, memo->data, cap < memo->size ? cap : memo->size);
+    return memo->size;
+}
+
+bool ui_layer_state_memo_remove(UI_STATE *state, ContextId context, UiPurpose purpose,
+                                uint64_t key){
+    UI_STATE_MEMO *memo = state ? memo_find(state, context, purpose, key) : NULL;
+    if(!memo)
+        return false;
+    memo_drop(state, memo);
+    return true;
+}
+// --------------------------------------------------
+
 // STALE-CONTEXT RECONCILIATION
 // --------------------------------------------------
 
@@ -650,6 +755,7 @@ static bool ui_reconcile_removed(UI_LAYER* ui_layer, UI_STATE* state,
 // longer validates (sibling modes degrade to remove, TO_SOURCE goes to the
 // entry's source; CLEAR still clears).
 static void ui_reconcile_full_sweep(UI_LAYER* ui_layer, UI_STATE* state){
+    memos_drop_removed(ui_layer, state, CONTEXT_ID_INVALID);
     for(size_t s = 0; s < state->capacity; s++){
         UI_STATE_ENTRY* e = &state->entries[s];
         if(e->state != ENTRY_OCCUPIED)
@@ -724,6 +830,7 @@ UiReconcileResult ui_layer_state_reconcile(UI_LAYER* ui_layer, UI_STATE* state){
         // pr == NAV_POLL_EVENT
         switch(ev.type){
         case CX_REMOVED:
+            memos_drop_removed(ui_layer, state, ev.id);
             if(ui_reconcile_removed(ui_layer, state, ev.id, ev.parent, ev.index))
                 result = UI_RECONCILE_CHANGED;
             break;

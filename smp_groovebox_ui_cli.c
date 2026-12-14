@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -27,6 +28,18 @@
 // (and not EOF, which is -1)
 #define INPUT_WAIT_REDRAW (-2)
 
+// the grid's size limits, whatever the terminal's
+#define NOTES_ROWS_MAX 256
+#define NOTES_LANES_MAX 32
+// the most notes one grid frame draws
+#define NOTES_DRAWN_MAX 4096
+
+// the notes grid of one clip: rows of steps, columns of lanes
+typedef struct _notes_view{
+    bool active;
+    UI_NAV_TRACKER tracker;
+} NOTES_VIEW;
+
 // the views helper_input_wait keeps in step with the data while no key is
 // pressed
 typedef struct _views_sync{
@@ -36,6 +49,7 @@ typedef struct _views_sync{
     // ui_layer_wake_fd(ui_layer, INPUT_WAIT_TICK_MS), requested once at
     // startup; -1 if unavailable - helper_input_wait falls back to ticking
     int wake_fd;
+    NOTES_VIEW *notes;
 } VIEWS_SYNC;
 
 // one context's actions and the key that picks each
@@ -74,17 +88,23 @@ enum UiPurpose{
     UI_PURPOSE_CURRENT = 3,
     // the rows drawn this frame, so a change to any of them - not only the
     // hovered one - makes reconcile report the view as changed
-    UI_PURPOSE_SHOWN = 4
+    UI_PURPOSE_SHOWN = 4,
+    // the notes grid's clip: its edits redraw the grid, each clip keeps its grid
+    UI_PURPOSE_NOTES = 5,
+    // each action's list opens again as it was left
+    UI_PURPOSE_LIST = 6
 };
 
 // navigation modes
 // standard - where standard hjkl navigation works
 // action - an action list is open, its letters pick an action
 // list - an action's argument is being picked from a live list
+// notes - a clip's notes grid, every key is the grid's
 enum Ui_Modes{
     UI_MODE_STANDARD = 1,
     UI_MODE_ACTION = 2,
-    UI_MODE_LIST = 3
+    UI_MODE_LIST = 3,
+    UI_MODE_NOTES = 4
 };
 
 
@@ -381,6 +401,10 @@ static bool helper_views_reconcile(const VIEWS_SYNC *sync) {
     return redraw;
 }
 
+static bool helper_notes_changed(UI_LAYER *ui_layer, const NOTES_VIEW *view) {
+    return view && view->active && ui_nav_note_session_changed(ui_layer, &view->tracker.notes);
+}
+
 // wait for a key, pulling fresh data meanwhile - woken by sync->wake_fd when
 // it is available, else by polling every INPUT_WAIT_TICK_MS.
 // Returns the key, EOF once stdin has ended, or INPUT_WAIT_REDRAW as soon as a
@@ -405,13 +429,15 @@ static int helper_input_wait(const VIEWS_SYNC *sync) {
         ui_layer_update_cycle(sync->ui_layer);
         if (helper_views_reconcile(sync))
             return INPUT_WAIT_REDRAW;
+        if (helper_notes_changed(sync->ui_layer, sync->notes))
+            return INPUT_WAIT_REDRAW;
     }
 }
 
 // one frame of a list session: re-anchor, draw, read a key, act. The main loop
-// drives it, so the list resyncs between keypresses. h/ESC closes a category
-// first, then steps back from a connect's targets to its source list. Returns
-// false once the session is over, with its closing message in msg
+// drives it, so the list resyncs between keypresses. h closes a category first,
+// then steps back from a connect's targets to its source list; ESC closes the
+// list. Returns false once the session is over, with its closing message in msg
 static bool helper_list_session_frame(UI_LAYER *ui_layer, UI_NAV_LIST_SESSION *session,
                                       const VIEWS_SYNC *sync, char *msg,
                                       size_t msg_cap) {
@@ -432,7 +458,7 @@ static bool helper_list_session_frame(UI_LAYER *ui_layer, UI_NAV_LIST_SESSION *s
     helper_list_title(&rows, path, title, sizeof(title));
     char header[256];
     snprintf(header, sizeof(header),
-             "%s (j/k move, l select, g group%s, h/ESC back)", title,
+             "%s (j/k move, l select, g group%s, h back, ESC close)", title,
              picking_targets ? ", c connected" : "");
     helper_list_render(&rows, header, msg, cur->idx);
 
@@ -446,9 +472,9 @@ static bool helper_list_session_frame(UI_LAYER *ui_layer, UI_NAV_LIST_SESSION *s
     if (input == EOF)
         return false;
 
+    if (input == 'h' && ui_nav_list_session_back(session) != UI_NAV_LIST_BACK_OVER)
+        return true;
     if (input == '\e' || input == 'h') {
-        if (ui_nav_list_session_back(session) != UI_NAV_LIST_BACK_OVER)
-            return true;
         snprintf(msg, msg_cap, "%s: cancelled.", label);
         return false;
     }
@@ -483,13 +509,306 @@ static bool helper_list_session_frame(UI_LAYER *ui_layer, UI_NAV_LIST_SESSION *s
     return true;
 }
 
+// lines the notes frame prints around the grid's rows
+#define NOTES_OVERHEAD 17
+// a row's playhead mark and label: ">   1.1  "
+#define NOTES_LABEL_W 9
+// a lane's cell and the space after it: "C#4  100 +240*  "
+#define NOTES_CELL_W 16
+// semitones up from the octave's C, one key each
+static const char notes_piano[] = "q2w3er5t6y7ui9o0p";
+
+static UI_NAV_NOTE_LANE notes_drawn[NOTES_DRAWN_MAX];
+static UI_NAV_TRACKER_CELL notes_cells[NOTES_ROWS_MAX * NOTES_LANES_MAX];
+
+static void helper_term_size(unsigned *rows, unsigned *cols) {
+    struct winsize ws;
+    bool got = ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row && ws.ws_col;
+    *rows = got ? ws.ws_row : 24;
+    *cols = got ? ws.ws_col : 80;
+}
+
+// C4 is 60
+static void helper_note_name(uint16_t pitch, char *out, size_t cap) {
+    static const char *names[12] = {"C", "C#", "D", "D#", "E", "F",
+                                    "F#", "G", "G#", "A", "A#", "B"};
+    snprintf(out, cap, "%s%d", names[pitch % 12], pitch / 12 - 1);
+}
+
+static const char *helper_notes_state(uint32_t flags) {
+    if (flags & DATA_SEQ_STOPPING)
+        return "playing, stops next";
+    if ((flags & DATA_SEQ_PLAYING) && (flags & DATA_SEQ_QUEUED))
+        return "playing, starts over next";
+    if (flags & DATA_SEQ_PLAYING)
+        return "playing";
+    if (flags & DATA_SEQ_QUEUED)
+        return "queued";
+    return "stopped";
+}
+
+static void helper_notes_length_text(uint32_t length, uint32_t step, char *out, size_t cap) {
+    if (length % step == 0)
+        snprintf(out, cap, "%u step%s", length / step, length == step ? "" : "s");
+    else
+        snprintf(out, cap, "%u ticks", length);
+}
+
+static void helper_notes_position(const UI_NAV_NOTE_FRAME *f, uint32_t tick, char *out,
+                                  size_t cap) {
+    UI_NAV_NOTE_POSITION at = ui_nav_note_position(f, tick);
+    snprintf(out, cap, "%u.%u.%u", at.bar, at.beat, at.step);
+}
+
+// open the grid on clip as it was left there. false when clip has no playhead
+static bool helper_notes_open(UI_LAYER *ui_layer, UI_STATE *state, NOTES_VIEW *view,
+                              ContextId clip) {
+    view->active = ui_nav_tracker_open(ui_layer, state, UI_PURPOSE_NOTES, &view->tracker, clip);
+    return view->active;
+}
+
+static void helper_notes_close(UI_LAYER *ui_layer, UI_STATE *state, NOTES_VIEW *view) {
+    view->active = false;
+    ui_nav_tracker_close(ui_layer, state, UI_PURPOSE_NOTES, &view->tracker);
+}
+
+// as many rows and lanes as the terminal fits. false when the clip is gone
+static bool helper_notes_layout(UI_LAYER *ui_layer, NOTES_VIEW *view) {
+    unsigned term_rows, term_cols;
+    helper_term_size(&term_rows, &term_cols);
+    uint32_t rows = term_rows >= NOTES_OVERHEAD + 4 ? term_rows - NOTES_OVERHEAD : 4;
+    if (rows > NOTES_ROWS_MAX)
+        rows = NOTES_ROWS_MAX;
+    uint32_t lanes = term_cols >= NOTES_LABEL_W + 2 * NOTES_CELL_W
+                         ? (term_cols - NOTES_LABEL_W) / NOTES_CELL_W
+                         : 1;
+    if (lanes > NOTES_LANES_MAX)
+        lanes = NOTES_LANES_MAX;
+    return ui_nav_tracker_layout(ui_layer, &view->tracker, rows, lanes, notes_cells,
+                                 notes_drawn, NOTES_DRAWN_MAX);
+}
+
+static void helper_notes_cell_text(const UI_NAV_TRACKER_CELL *cell, const UI_NAV_NOTE_WINDOW *w,
+                                   char *out, size_t cap) {
+    if (!cell->note) {
+        snprintf(out, cap, "  %c", cell->sounds ? '|' : '.');
+        return;
+    }
+    const DataSeqEvent *ev = &cell->note->note;
+    char name[8];
+    helper_note_name(ev->number, name, sizeof(name));
+    uint32_t offset = 0;
+    ui_nav_note_window_row(w, ev->start, NULL, &offset);
+    int len = snprintf(out, cap, "%-4s %3d", name, (int)ev->value);
+    if (offset && len >= 0 && (size_t)len < cap)
+        len += snprintf(out + len, cap - (size_t)len, " +%u", offset);
+    if (cell->more && len >= 0 && (size_t)len < cap)
+        snprintf(out + len, cap - (size_t)len, "*");
+}
+
+// "bar.beat" on a beat's first row, ".step" on the others
+static void helper_notes_row_label(const UI_NAV_NOTE_FRAME *f, uint32_t tick, char *out,
+                                   size_t cap) {
+    UI_NAV_NOTE_POSITION at = ui_nav_note_position(f, tick);
+    if (at.step == 1)
+        snprintf(out, cap, "%4u.%-2u", at.bar, at.beat);
+    else
+        snprintf(out, cap, "    .%-2u", at.step);
+}
+
+static void helper_notes_render(UI_LAYER *ui_layer, const NOTES_VIEW *view, const char *msg) {
+    const UI_NAV_TRACKER *tr = &view->tracker;
+    const UI_NAV_NOTE_SESSION *s = &tr->notes;
+    const UI_NAV_NOTE_FRAME *f = &s->frame;
+    const DataSeqPlayhead *ph = &f->playhead;
+    const UI_NAV_NOTE_WINDOW *w = &s->window;
+    const char *clip_name = ui_layer_context_name_return(ui_layer, s->clip);
+    const char *track_name = ui_layer_context_name_return(
+        ui_layer, ui_layer_context_parent_return(ui_layer, s->clip));
+    printf("----| Notes: %s / %s |----\n", track_name ? track_name : "?",
+           clip_name ? clip_name : "?");
+
+    uint32_t bars = ph->length / f->bar;
+    uint32_t steps = ui_nav_note_session_steps(s);
+    printf("%u/%u, %u bar%s, %u step%s a beat | %s", f->bar / f->beat, 4 * DATA_SEQ_PPQ / f->beat,
+           bars, bars == 1 ? "" : "s", steps, steps == 1 ? "" : "s",
+           helper_notes_state(ph->flags));
+    if (ph->flags & DATA_SEQ_PLAYING) {
+        char at[32];
+        helper_notes_position(f, ph->tick, at, sizeof(at));
+        printf(" %s", at);
+    }
+    if (s->follow)
+        printf(", follow");
+    if (f->past_end)
+        printf(" | %zu past the end", f->past_end);
+    char length[32];
+    helper_notes_length_text(s->length, f->step, length, sizeof(length));
+    printf("\nNew notes: octave %d, velocity %d, length %s\n%*s", view->tracker.octave,
+           (int)s->velocity, length, NOTES_LABEL_W, "");
+    for (uint32_t c = 0; c < tr->lanes; c++) {
+        char head[16];
+        snprintf(head, sizeof(head), "lane %u", tr->first_lane + c + 1);
+        printf("%-*s", NOTES_CELL_W, head);
+    }
+    printf("\n%s\n", w->first > 0 ? "    ..." : "");
+
+    for (uint32_t r = 0; r < f->rows; r++) {
+        uint32_t tick = w->first + r * f->step;
+        char label[16];
+        helper_notes_row_label(f, tick, label, sizeof(label));
+        bool bar_row = tick % f->bar == 0;
+        printf("%c%s%s%s ", f->play_row == tick / f->step ? '>' : ' ', bar_row ? "\e[1m" : "",
+               label, bar_row ? "\e[22m" : "");
+        for (uint32_t c = 0; c < tr->lanes; c++) {
+            char text[32];
+            helper_notes_cell_text(&notes_cells[r * tr->lanes + c], w, text, sizeof(text));
+            bool cursor = r == f->cursor_row && tr->first_lane + c == s->cursor.lane;
+            printf("%s%-*s%s ", cursor ? "\e[7m" : "", NOTES_CELL_W - 1, text,
+                   cursor ? "\e[27m" : "");
+        }
+        printf("\n");
+    }
+    bool to_end = w->first + (f->rows - 1) * f->step == f->last_row;
+    printf("%s\n", to_end ? "    -- end --" : "    ...");
+    if (tr->count > NOTES_DRAWN_MAX)
+        printf("(the first %d of %zu notes drawn)\n", NOTES_DRAWN_MAX, tr->count);
+
+    char at[32];
+    helper_notes_position(f, w->first + f->cursor_row * f->step, at, sizeof(at));
+    printf("\nCursor %s, lane %u: ", at, s->cursor.lane + 1);
+    if (!f->at.id) {
+        printf("empty\n");
+    } else {
+        const DataSeqEvent *ev = &f->at;
+        char name[8];
+        helper_note_name(ev->number, name, sizeof(name));
+        helper_notes_length_text(ev->length ? ev->length : 1, f->step, length,
+                                 sizeof(length));
+        printf("%s, velocity %d, length %s", name, (int)ev->value, length);
+        if (ev->start % f->step)
+            printf(", %u ticks after the row", ev->start % f->step);
+        printf("\n");
+    }
+    printf("\nq2w3er5t6y7u i9o0p note  hjkl move  J/K bar  g/G first/last  </> octave\n"
+           "[/] steps a beat  -/+ velocity  ,/. length  x delete  f follow\n"
+           "SPACE launch / stop  ESC back\n");
+    printf("\nMessages:\n");
+    if (msg[0])
+        printf("%s\n", msg);
+}
+
+static void helper_notes_launch_stop(UI_LAYER *ui_layer, const NOTES_VIEW *view, char *msg,
+                                     size_t cap) {
+    UI_NAV_ACTION action;
+    if (!ui_nav_clip_toggle_action(ui_layer, view->tracker.notes.clip, &action)) {
+        snprintf(msg, cap, "Launch / stop: not here.");
+        return;
+    }
+    helper_action_result_msg(ui_nav_action_run(ui_layer, &action, NULL),
+                             helper_action_label(&action.action), msg, cap);
+}
+
+// act on one key of the grid. false when it closes the grid
+static bool helper_notes_key(UI_LAYER *ui_layer, NOTES_VIEW *view, int input, char *msg,
+                             size_t cap) {
+    UI_NAV_TRACKER *tr = &view->tracker;
+    UI_NAV_NOTE_SESSION *s = &tr->notes;
+    const char *piano = input > 0 && input < 128 ? strchr(notes_piano, input) : NULL;
+    if (piano) {
+        int pitch = (tr->octave + 1) * 12 + (int)(piano - notes_piano);
+        if (pitch > 127) {
+            snprintf(msg, cap, "Note: out of range, change the octave.");
+            return true;
+        }
+        DataActionResult result = ui_nav_tracker_enter(ui_layer, tr, (uint16_t)pitch);
+        if (result != DATA_ACTION_OK)
+            helper_action_result_msg(result, "Note", msg, cap);
+        return true;
+    }
+    DataActionResult result = DATA_ACTION_OK;
+    const char *what = "";
+    switch (input) {
+    case '\e':
+        return false;
+    case 'h':
+    case 'l':
+        ui_nav_tracker_lane(tr, input == 'h' ? -1 : 1);
+        break;
+    case 'j':
+    case 'k':
+        ui_nav_note_session_move(s, input == 'j' ? 1 : -1, 0);
+        break;
+    case 'J':
+    case 'K':
+        ui_nav_note_session_move(s, 0, input == 'J' ? 1 : -1);
+        break;
+    case 'g':
+    case 'G':
+        ui_nav_note_session_go(s, input == 'g' ? 0 : INT64_MAX);
+        break;
+    case '<':
+    case '>':
+        ui_nav_tracker_octave(tr, input == '<' ? -1 : 1);
+        break;
+    case '[':
+    case ']':
+        ui_nav_note_session_zoom(s, input == '[' ? -1 : 1);
+        break;
+    case '-':
+    case '+':
+    case '=':
+        what = "Velocity";
+        result = ui_nav_note_session_velocity(ui_layer, s, input == '-' ? -1 : 1);
+        break;
+    case ',':
+    case '.':
+        what = "Length";
+        result = ui_nav_tracker_length(ui_layer, tr, input == '.');
+        break;
+    case 'x':
+    case '\b':
+    case 127:
+        what = "Delete";
+        result = ui_nav_note_session_delete(ui_layer, s);
+        break;
+    case ' ':
+        helper_notes_launch_stop(ui_layer, view, msg, cap);
+        break;
+    case 'f':
+        s->follow = !s->follow;
+        break;
+    }
+    if (result != DATA_ACTION_OK)
+        helper_action_result_msg(result, what, msg, cap);
+    return true;
+}
+
+// one frame of the notes grid, as helper_list_session_frame. false once it is
+// closed, with its closing message in msg
+static bool helper_notes_frame(UI_LAYER *ui_layer, NOTES_VIEW *view, const VIEWS_SYNC *sync,
+                               char *msg, size_t msg_cap) {
+    if (!helper_notes_layout(ui_layer, view)) {
+        snprintf(msg, msg_cap, "Notes: the clip is gone.");
+        return false;
+    }
+    helper_notes_render(ui_layer, view, msg);
+    int input = helper_input_wait(sync);
+    if (input == INPUT_WAIT_REDRAW)
+        return true;
+    msg[0] = '\0';
+    if (input == EOF)
+        return false;
+    return helper_notes_key(ui_layer, view, input, msg, msg_cap);
+}
+
 // dispatch to the function that knows how to collect that action's arguments.
 // Returns true when that is a list: the session is set up in *session and the
 // main loop drives it from then on. scope_from is where the user is - a list
 // opens narrowed to it when it can be
-static bool helper_action_resolve(UI_LAYER *ui_layer, const UI_NAV_ACTION *chosen,
-                                  ContextId scope_from, UI_NAV_LIST_SESSION *session,
-                                  char *msg, size_t msg_cap) {
+static bool helper_action_resolve(UI_LAYER *ui_layer, UI_STATE *state,
+                                  const UI_NAV_ACTION *chosen, ContextId scope_from,
+                                  UI_NAV_LIST_SESSION *session, char *msg, size_t msg_cap) {
     if (!msg || msg_cap == 0)
         return false;
     msg[0] = '\0';
@@ -519,8 +838,8 @@ static bool helper_action_resolve(UI_LAYER *ui_layer, const UI_NAV_ACTION *chose
         return false;
     case UI_NAV_INPUT_LIST_CHOICE:
     case UI_NAV_INPUT_LIST_CONNECT:
-        ui_nav_list_session_start(session, chosen, input, specs);
-        ui_nav_list_session_narrow_to(ui_layer, session, scope_from);
+        ui_nav_list_session_start(ui_layer, state, UI_PURPOSE_LIST, session, chosen, input,
+                                  specs, scope_from);
         return true;
     case UI_NAV_INPUT_MISCONFIGURED:
         snprintf(msg, msg_cap, "%s: misconfigured.", label);
@@ -591,9 +910,12 @@ int main() {
     char action_status_msg[128] = {0};
     // the list being browsed while ui_nav_mode == UI_MODE_LIST
     UI_NAV_LIST_SESSION list_session = {0};
+    // the grid shown while ui_nav_mode == UI_MODE_NOTES
+    NOTES_VIEW notes_view = {0};
     // what the input wait keeps up to date while no key is pressed
     const VIEWS_SYNC views_sync = {ui_layer, states_all, STATES_COUNT,
-                                   ui_layer_wake_fd(ui_layer, INPUT_WAIT_TICK_MS)};
+                                   ui_layer_wake_fd(ui_layer, INPUT_WAIT_TICK_MS),
+                                   &notes_view};
 
     while (1) {
         // erase the terminal
@@ -625,13 +947,23 @@ int main() {
             (UiStalePolicy){.mode = UI_STALE_PREV_SIBLING});
 
         printf("\e[22m");
+        if (ui_nav_mode == UI_MODE_NOTES) {
+            if (!helper_notes_frame(ui_layer, &notes_view, &views_sync, action_status_msg,
+                                    sizeof(action_status_msg))) {
+                helper_notes_close(ui_layer, state_main, &notes_view);
+                ui_nav_mode = UI_MODE_STANDARD;
+            }
+            continue;
+        }
         // a list session owns the whole frame; it runs after the update cycle
         // above, so it always draws the list as it is now
         if (ui_nav_mode == UI_MODE_LIST) {
             if (!helper_list_session_frame(ui_layer, &list_session,
                                            &views_sync, action_status_msg,
-                                           sizeof(action_status_msg)))
+                                           sizeof(action_status_msg))) {
+                ui_nav_list_session_end(ui_layer, state_main, UI_PURPOSE_LIST, &list_session);
                 ui_nav_mode = UI_MODE_STANDARD;
+            }
             continue;
         }
         if(ui_nav_mode == UI_MODE_ACTION)
@@ -703,7 +1035,7 @@ int main() {
             printf("\nPick an action with its letter, another list with 0-9, ESC back\n");
         else
             printf("\nNavigate with h,j,k,l. Change param values with -/+. "
-                   "Open actions with 0-9\n");
+                   "Open actions with 0-9. Edit a clip's notes with e\n");
         printf("\nMessages:\n");
         if (action_status_msg[0])
             printf("%s\n", action_status_msg);
@@ -743,7 +1075,7 @@ int main() {
                         ? state_current_context_hovered
                         : state_main_context_current;
                 bool listing = helper_action_resolve(
-                    ui_layer, chosen, scope_from, &list_session,
+                    ui_layer, state_main, chosen, scope_from, &list_session,
                     action_status_msg, sizeof(action_status_msg));
                 ui_nav_mode = listing ? UI_MODE_LIST : UI_MODE_STANDARD;
                 break;
@@ -779,6 +1111,20 @@ int main() {
                 ui_nav_context_exit(ui_layer, state_main, id_root,
                                     UI_PURPOSE_CURRENT);
                 break;
+            case 'e': {
+                // the hovered clip, else the one the cursor is in
+                ContextId clip = state_current_context_hovered;
+                DataSeqPlayhead playhead;
+                if (!ui_layer_context_playhead(ui_layer, clip, &playhead))
+                    clip = state_main_context_current;
+                if (helper_notes_open(ui_layer, state_main, &notes_view, clip)) {
+                    ui_nav_mode = UI_MODE_NOTES;
+                    action_status_msg[0] = '\0';
+                } else
+                    snprintf(action_status_msg, sizeof(action_status_msg),
+                             "Notes: hover a clip or go into one.");
+                break;
+            }
             case 'q':
                 exit = 1;
                 break;
