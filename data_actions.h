@@ -45,6 +45,8 @@ typedef enum {
     DATA_ACTION_VELOCITY_SCALE, // scale the context's notes' velocities
     DATA_ACTION_CLEAR,        // remove what the context holds (a clip's notes)
     DATA_ACTION_DUPLICATE,    // a copy of the context, out_new
+    DATA_ACTION_RENAME,       // give the context another name, "" for its
+                               // default one
 } DataActionType;
 
 typedef enum {
@@ -145,6 +147,9 @@ typedef struct {
         struct {
             const char *name;
         } save;
+        struct {
+            const char *name;
+        } rename;
         // QUANTIZE: steps a beat, TRANSPOSE: semitones, VELOCITY_SCALE:
         // percent
         struct {

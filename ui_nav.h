@@ -85,7 +85,7 @@ bool ui_nav_memo_recall(UI_STATE *state, ContextId context, UiPurpose purpose, u
                         void *out, size_t size);
 
 // most actions ui_nav_actions_gather reads from one context
-#define UI_NAV_CONTEXT_ACTIONS_MAX 8
+#define UI_NAV_CONTEXT_ACTIONS_MAX 16
 
 // an action and the context it acts on
 typedef struct _ui_nav_action{
@@ -130,8 +130,8 @@ DataActionResult ui_nav_action_run_adjust(UI_LAYER *ui_layer, const UI_NAV_ACTIO
 // value is a DATA_ACTION_SET_VALUE's value, else a notes action's amount
 DataActionResult ui_nav_action_run_number(UI_LAYER *ui_layer, const UI_NAV_ACTION *action,
                                           double value, ContextId *out_new);
-// text is the name to save under for DATA_ACTION_SAVE, else a path. Borrowed
-// for the call only
+// text is the name to save under for DATA_ACTION_SAVE, the new name for
+// DATA_ACTION_RENAME, else a path. Borrowed for the call only
 DataActionResult ui_nav_action_run_text(UI_LAYER *ui_layer, const UI_NAV_ACTION *action,
                                         const char *text, ContextId *out_new);
 

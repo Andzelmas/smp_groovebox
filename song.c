@@ -579,6 +579,9 @@ static JSON_VAL *song_tracks_write(const SONG *song, JSON_DOC *doc) {
         JSON_VAL *entry = json_new_object(doc);
         json_obj_set(entry, "num",
                      json_new_int(doc, seq_track_num(seq, track)));
+        if (seq_track_named(seq, track))
+            json_obj_set(entry, "name",
+                         json_new_string(doc, seq_track_name(seq, track)));
         json_obj_set(entry, "params",
                      song_params_write(doc, seq_track_params(seq, track)));
         JSON_VAL *clips = json_new_array(doc);
@@ -588,6 +591,9 @@ static JSON_VAL *song_tracks_write(const SONG *song, JSON_DOC *doc) {
             JSON_VAL *clip_entry = json_new_object(doc);
             json_obj_set(clip_entry, "num",
                          json_new_int(doc, seq_clip_num(seq, clip)));
+            if (seq_clip_named(seq, clip))
+                json_obj_set(clip_entry, "name",
+                             json_new_string(doc, seq_clip_name(seq, clip)));
             json_obj_set(clip_entry, "params",
                          song_params_write(doc, seq_clip_params(seq, clip)));
             json_obj_set(clip_entry, "notes", song_notes_write(doc, seq, clip));
@@ -858,7 +864,9 @@ static const JSON_VAL *song_member(const JSON_VAL *obj, const char *key,
         return v;
     log_append_logfile("song: %s:%u: \"%s\" is not %s, skipped\n", file,
                        json_line(v), key,
-                       type == JSON_ARRAY ? "an array" : "an object");
+                       type == JSON_ARRAY    ? "an array"
+                       : type == JSON_STRING ? "a string"
+                                             : "an object");
     return NULL;
 }
 
@@ -1082,6 +1090,23 @@ static void song_notes_load(SEQUENCER *seq, int clip, const JSON_VAL *notes,
     free(edits);
 }
 
+typedef int (*SONG_RENAME_FN)(SEQUENCER *seq, int id, const char *name);
+
+// the entry's "name" through rename_fn, logged when refused. where is the
+// item as the log names it. true when it was renamed
+static bool song_name_load(SEQUENCER *seq, int id, SONG_RENAME_FN rename_fn,
+                           const JSON_VAL *entry, const char *file,
+                           const char *where) {
+    const JSON_VAL *v = song_member(entry, "name", JSON_STRING, file);
+    if (!v)
+        return false;
+    if (rename_fn(seq, id, json_as_string(v)) == 0)
+        return true;
+    log_append_logfile("song: %s:%u: \"name\" refused, %s keeps its own\n",
+                       file, json_line(v), where);
+    return false;
+}
+
 static void song_clip_load(SEQUENCER *seq, int track, const JSON_VAL *entry,
                            const char *file) {
     const char *track_name = seq_track_name(seq, track);
@@ -1105,6 +1130,9 @@ static void song_clip_load(SEQUENCER *seq, int track, const JSON_VAL *entry,
     if (num != 0 && seq_clip_num(seq, clip) != num)
         log_append_logfile("song: %s:%u: clip number %u is taken, it is %s\n",
                            file, json_line(entry), num, where);
+    if (song_name_load(seq, clip, seq_clip_rename, entry, file, where))
+        snprintf(where, sizeof(where), "%s %s", track_name,
+                 seq_clip_name(seq, clip));
     song_params_read(seq_clip_params(seq, clip),
                      song_member(entry, "params", JSON_OBJECT, file), file,
                      where);
@@ -1136,6 +1164,8 @@ static uint32_t song_track_load(const SONG *song, const JSON_VAL *entry,
     if (num != 0 && seq_track_num(seq, track) != num)
         log_append_logfile("song: %s:%u: track number %u is taken, it is %s\n",
                            file, json_line(entry), num, name);
+    // name is the track's own, so a rename shows in it
+    song_name_load(seq, track, seq_track_rename, entry, file, name);
     song_params_read(seq_track_params(seq, track),
                      song_member(entry, "params", JSON_OBJECT, file), file,
                      name);

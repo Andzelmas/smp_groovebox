@@ -142,6 +142,11 @@ uint32_t seq_track_uid(SEQUENCER *seq, int track_id);
 // the N of its name
 uint32_t seq_track_num(SEQUENCER *seq, int track_id);
 const char *seq_track_name(SEQUENCER *seq, int track_id);
+// "" gives back "Track_N". -1, the name kept, on error or for a name
+// str_name_valid refuses: at most 31 bytes
+int seq_track_rename(SEQUENCER *seq, int track_id, const char *name);
+// the name came from a rename, it is not the default
+bool seq_track_named(SEQUENCER *seq, int track_id);
 PRM_CONTAIN *seq_track_params(SEQUENCER *seq, int track_id);
 // opaque handle, valid while the track lives. NULL for an empty slot
 void *seq_track_handle(SEQUENCER *seq, int track_id);
@@ -152,9 +157,9 @@ bool seq_track_resolve(void *handle, SEQUENCER **out_seq, int *out_track_id);
 // among the track's clips. Its params: Length in bars of its meter,
 // Meter_Num, Meter_Den, Loop (on). Returns its uid, 0 on failure
 uint32_t seq_clip_add(SEQUENCER *seq, int track_id, uint32_t num);
-// a copy of the clip at the end of its track's, named as seq_clip_add names a
-// new one: its params' values and its events with new ids. Returns its uid, 0
-// on failure
+// a copy of the clip at the end of its track's: its name if it was renamed
+// (else named as seq_clip_add names a new one), its params' values and its
+// events with new ids. Returns its uid, 0 on failure
 uint32_t seq_clip_duplicate(SEQUENCER *seq, int clip_id);
 // -1 on error
 int seq_clip_remove(SEQUENCER *seq, int clip_id);
@@ -173,6 +178,8 @@ uint32_t seq_clip_uid(SEQUENCER *seq, int clip_id);
 uint32_t seq_clip_track_uid(SEQUENCER *seq, int clip_id);
 uint32_t seq_clip_num(SEQUENCER *seq, int clip_id);
 const char *seq_clip_name(SEQUENCER *seq, int clip_id);
+int seq_clip_rename(SEQUENCER *seq, int clip_id, const char *name);
+bool seq_clip_named(SEQUENCER *seq, int clip_id);
 PRM_CONTAIN *seq_clip_params(SEQUENCER *seq, int clip_id);
 void *seq_clip_handle(SEQUENCER *seq, int clip_id);
 bool seq_clip_resolve(void *handle, SEQUENCER **out_seq, int *out_clip_id);

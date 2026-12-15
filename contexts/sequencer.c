@@ -8,8 +8,11 @@
 #include "sequencer.h"
 #include "../types.h"
 #include "../util_funcs/ring_buffer.h"
+#include "../util_funcs/string_funcs.h"
 
 #define SEQ_NAME_MAX 32
+#define SEQ_TRACK_WORD "Track"
+#define SEQ_CLIP_WORD "Clip"
 #define SEQ_STORE_START 8
 // launch / stop requests a track's queue holds
 #define SEQ_REQ_QUEUE 16
@@ -182,6 +185,8 @@ typedef struct _seq_item {
     // the N of the name
     uint32_t num;
     char name[SEQ_NAME_MAX];
+    // a rename gave the name, it is not word_N
+    bool named;
     PRM_CONTAIN *params;
 } SEQ_ITEM;
 
@@ -314,6 +319,11 @@ static bool store_num_used(const SEQ_STORE *store, uint32_t parent_uid,
     return false;
 }
 
+static void item_name_default(SEQ_ITEM *item, const char *word) {
+    snprintf(item->name, sizeof(item->name), "%s_%u", word, item->num);
+    item->named = false;
+}
+
 // not in the store yet. num 0 or a used one: the lowest free
 static void item_init(SEQ_ITEM *item, SEQUENCER *seq, const SEQ_STORE *store,
                       uint32_t parent_uid, uint32_t uid, uint32_t num,
@@ -326,7 +336,22 @@ static void item_init(SEQ_ITEM *item, SEQUENCER *seq, const SEQ_STORE *store,
         for (num = 1; store_num_used(store, parent_uid, num); num++)
             ;
     item->num = num;
-    snprintf(item->name, sizeof(item->name), "%s_%u", word, item->num);
+    item_name_default(item, word);
+}
+
+// in place, so a borrowed name stays valid. "" gives back word_N
+static int item_rename(SEQ_ITEM *item, const char *name, const char *word) {
+    if (!name)
+        return -1;
+    if (name[0] == '\0') {
+        item_name_default(item, word);
+        return 0;
+    }
+    if (!str_name_valid(name, sizeof(item->name) - 1))
+        return -1;
+    snprintf(item->name, sizeof(item->name), "%s", name);
+    item->named = true;
+    return 0;
 }
 
 static bool item_resolve(void *handle, SEQUENCER **out_seq, int *out_id) {
@@ -629,7 +654,7 @@ uint32_t seq_track_add(SEQUENCER *seq, uint32_t num) {
     if (!track)
         return 0;
     item_init(&track->item, seq, &seq->tracks, 0, ++next_track_uid, num,
-              "Track");
+              SEQ_TRACK_WORD);
     track->rt = track_rt_new(seq->transport);
     if (track->rt && track_params_init(track) == 0)
         track->node = graph_node_add(seq->graph, seq->track_tag,
@@ -698,6 +723,16 @@ const char *seq_track_name(SEQUENCER *seq, int track_id) {
     return track ? track->item.name : NULL;
 }
 
+int seq_track_rename(SEQUENCER *seq, int track_id, const char *name) {
+    SEQ_TRACK *track = track_get(seq, track_id);
+    return track ? item_rename(&track->item, name, SEQ_TRACK_WORD) : -1;
+}
+
+bool seq_track_named(SEQUENCER *seq, int track_id) {
+    SEQ_TRACK *track = track_get(seq, track_id);
+    return track && track->item.named;
+}
+
 PRM_CONTAIN *seq_track_params(SEQUENCER *seq, int track_id) {
     SEQ_TRACK *track = track_get(seq, track_id);
     return track ? track->item.params : NULL;
@@ -719,7 +754,7 @@ uint32_t seq_clip_add(SEQUENCER *seq, int track_id, uint32_t num) {
     if (!clip)
         return 0;
     item_init(&clip->item, seq, &seq->clips, track->item.uid, ++next_clip_uid,
-              num, "Clip");
+              num, SEQ_CLIP_WORD);
     if (clip_params_init(clip) == 0)
         clip->item.self_id = store_push(&seq->clips, &clip->item);
     if (clip->item.self_id < 0) {
@@ -751,6 +786,8 @@ uint32_t seq_clip_duplicate(SEQUENCER *seq, int clip_id) {
         free(events);
         return 0;
     }
+    if (clip->item.named)
+        item_rename(&copy->item, clip->item.name, SEQ_CLIP_WORD);
     for (int i = SEQ_CLIP_PARAM_NONE + 1; i < SEQ_CLIP_PARAM_COUNT; i++)
         param_set_value(copy->item.params, copy->val[i],
                         param_get_value(clip->item.params, clip->val[i], 0),
@@ -828,6 +865,16 @@ uint32_t seq_clip_num(SEQUENCER *seq, int clip_id) {
 const char *seq_clip_name(SEQUENCER *seq, int clip_id) {
     SEQ_CLIP *clip = clip_get(seq, clip_id);
     return clip ? clip->item.name : NULL;
+}
+
+int seq_clip_rename(SEQUENCER *seq, int clip_id, const char *name) {
+    SEQ_CLIP *clip = clip_get(seq, clip_id);
+    return clip ? item_rename(&clip->item, name, SEQ_CLIP_WORD) : -1;
+}
+
+bool seq_clip_named(SEQUENCER *seq, int clip_id) {
+    SEQ_CLIP *clip = clip_get(seq, clip_id);
+    return clip && clip->item.named;
 }
 
 PRM_CONTAIN *seq_clip_params(SEQUENCER *seq, int clip_id) {

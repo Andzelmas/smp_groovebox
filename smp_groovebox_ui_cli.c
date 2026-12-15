@@ -20,6 +20,7 @@
 #define VIEW_ROWS 21
 
 #define STATES_COUNT 2 // how many states on this program
+#define ACTION_RENDER_IN_ROW 4 //how many actions to render in one row for a context
 // digit 0: the hovered context, 1..9: root down the path to the current one
 #define ACTION_LISTS_COUNT 10
 // while waiting for a key, pull fresh data from the ui_layer this often (ms)
@@ -364,7 +365,7 @@ static void helper_action_do_number(UI_LAYER *ui_layer, const UI_NAV_ACTION *cho
                              label, msg, msg_cap);
 }
 
-// single PATH (ADD_FILE_PATH) or STRING (SAVE) arg: cooked-mode text entry.
+// single PATH (ADD_FILE_PATH) or STRING (SAVE, RENAME) arg: cooked-mode text entry.
 static void helper_action_do_text(UI_LAYER *ui_layer, const UI_NAV_ACTION *chosen,
                                   const DataArgSpec *spec, const char *label, char *msg,
                                   size_t msg_cap) {

@@ -733,6 +733,37 @@ static DataActionResult app_param_config_reload(APP_INFO *app_data,
                                                 const char *kind,
                                                 const char *id);
 
+// Rename, on every context a user names
+static DataAction app_rename_action(void) {
+    return (DataAction){
+        .type = DATA_ACTION_RENAME,
+        .label = "Rename",
+        .tooltip = "Give this a new name, an empty one gives back the default",
+        .enabled = true,
+        .style = DATA_ACTION_STYLE_NORMAL,
+    };
+}
+static size_t app_rename_args(DataArgSpec *out, size_t cap) {
+    if (!out || cap < 1)
+        return 0;
+    out[0] = (DataArgSpec){
+        .name = "name",
+        .label = "Name",
+        .kind = DATA_ARG_STRING,
+        .required = true,
+        .list = DATA_LIST_NONE,
+    };
+    return 1;
+}
+// res is the module's rename, 0 when it took the name
+static DataActionResult app_renamed(APP_INFO *app_data, int res,
+                                    ContextId id) {
+    if (res != 0)
+        return DATA_ACTION_ERR_INVALID;
+    app_data_push_event(app_data, DATA_EVENT_CHANGED, id);
+    return DATA_ACTION_OK;
+}
+
 // the Trk container: constant name, the transport's params as children.
 static size_t trk_child_count(void *user_data) {
     return cx_param_level_count(transport_param_container(user_data), 0);
@@ -1659,7 +1690,7 @@ static size_t cx_clip_action_list(void *user_data, void *root_user_data,
     if (n < cap)
         out[n++] = (DataAction){
             .type = DATA_ACTION_VELOCITY_SCALE,
-            .label = "Scale velocity",
+            .label = "Scale_Velocity",
             .tooltip = "Scale every note's velocity by a percent",
             .enabled = true,
             .style = DATA_ACTION_STYLE_NORMAL,
@@ -1690,12 +1721,16 @@ static size_t cx_clip_action_list(void *user_data, void *root_user_data,
         };
     if (n < cap)
         out[n++] = app_param_config_reload_action(root_user_data);
+    if (n < cap)
+        out[n++] = app_rename_action();
     return n;
 }
 static size_t cx_clip_action_args(void *user_data, DataActionType type,
                                   uint32_t id, DataArgSpec *out, size_t cap) {
     (void)user_data;
     (void)id;
+    if (type == DATA_ACTION_RENAME)
+        return app_rename_args(out, cap);
     if (!out || cap < 1)
         return 0;
     if (type == DATA_ACTION_QUANTIZE)
@@ -1778,6 +1813,10 @@ static DataActionResult cx_clip_action_do(void *user_data, void *root_user_data,
     case DATA_ACTION_REMOVE:
         return seq_clip_remove(seq, clip) == 0 ? DATA_ACTION_OK
                                                : DATA_ACTION_ERR_DATA;
+    case DATA_ACTION_RENAME:
+        return app_renamed(root_user_data,
+                           seq_clip_rename(seq, clip, req->rename.name),
+                           cx_clip_id(user_data));
     default:
         return DATA_ACTION_ERR_INVALID;
     }
@@ -1935,7 +1974,7 @@ static size_t cx_track_action_list(void *user_data, void *root_user_data,
         out[n++] = (DataAction){
             .type = DATA_ACTION_COMMAND,
             .id = TRACK_ACTION_ADD_CLIP,
-            .label = "Add clip",
+            .label = "Add_Clip",
             .tooltip = "Add an empty clip to this track",
             .enabled = true,
             .style = DATA_ACTION_STYLE_NORMAL,
@@ -1958,7 +1997,15 @@ static size_t cx_track_action_list(void *user_data, void *root_user_data,
         };
     if (n < cap)
         out[n++] = app_param_config_reload_action(root_user_data);
+    if (n < cap)
+        out[n++] = app_rename_action();
     return n;
+}
+static size_t cx_track_action_args(void *user_data, DataActionType type,
+                                   uint32_t id, DataArgSpec *out, size_t cap) {
+    (void)user_data;
+    (void)id;
+    return type == DATA_ACTION_RENAME ? app_rename_args(out, cap) : 0;
 }
 static DataActionResult cx_track_action_do(void *user_data,
                                            void *root_user_data,
@@ -1978,6 +2025,17 @@ static DataActionResult cx_track_action_do(void *user_data,
     if (req->type == DATA_ACTION_STOP)
         return seq_track_stop(seq, track) == 0 ? DATA_ACTION_OK
                                                : DATA_ACTION_ERR_DATA;
+    if (req->type == DATA_ACTION_RENAME) {
+        DataActionResult res =
+            app_renamed(root_user_data,
+                        seq_track_rename(seq, track, req->rename.name),
+                        cx_track_id(user_data));
+        // the Connect rows of its ports group under its name
+        if (res == DATA_ACTION_OK)
+            app_data_push_event(root_user_data, DATA_EVENT_CHANGED,
+                                MAKE_ID(DATA_NS_SINGLETON, SID_ROOT));
+        return res;
+    }
     if (req->type != DATA_ACTION_COMMAND || req->id != TRACK_ACTION_ADD_CLIP)
         return DATA_ACTION_ERR_INVALID;
     uint32_t uid = seq_clip_add(seq, track, 0);
@@ -1997,6 +2055,7 @@ static const DataOps cx_track_ops = {
     .child_count = cx_track_child_count,
     .child_at = cx_track_child_at,
     .action_list = cx_track_action_list,
+    .action_args = cx_track_action_args,
     .action_do = cx_track_action_do,
 };
 
@@ -2030,7 +2089,7 @@ static size_t sequencer_action_list(void *user_data, void *root_user_data,
     out[0] = (DataAction){
         .type = DATA_ACTION_COMMAND,
         .id = SEQ_ACTION_ADD_TRACK,
-        .label = "Add track",
+        .label = "Add_Track",
         .tooltip = "Add a track with a MIDI out",
         .enabled = true,
         .style = DATA_ACTION_STYLE_NORMAL,
@@ -2300,7 +2359,7 @@ static size_t root_action_list(void *user_data, void *root_user_data,
     if (n < cap)
         out[n++] = (DataAction){
             .type = DATA_ACTION_SAVE,
-            .label = "Save song",
+            .label = "Save_Song",
             .tooltip = "Save the song to a path, an empty one saves the "
                        "current song",
             .enabled = true,
@@ -2309,7 +2368,7 @@ static size_t root_action_list(void *user_data, void *root_user_data,
     if (n < cap)
         out[n++] = (DataAction){
             .type = DATA_ACTION_LOAD,
-            .label = "Load song",
+            .label = "Load_Song",
             .tooltip = "Replace the song with a saved one",
             .enabled = true,
             .style = DATA_ACTION_STYLE_DANGEROUS,
@@ -2318,7 +2377,7 @@ static size_t root_action_list(void *user_data, void *root_user_data,
         out[n++] = (DataAction){
             .type = DATA_ACTION_COMMAND,
             .id = ROOT_ACTION_NEW_SONG,
-            .label = "New song",
+            .label = "New_Song",
             .tooltip = "Replace the song with the template, or an empty one",
             .enabled = true,
             .style = DATA_ACTION_STYLE_DANGEROUS,
@@ -2674,7 +2733,7 @@ static bool app_param_config_on(APP_INFO *app_data) {
 static DataAction app_param_config_reload_action(APP_INFO *app_data) {
     return (DataAction){
         .type = DATA_ACTION_REFRESH,
-        .label = "Reload param config",
+        .label = "Param_Config_Reload",
         .tooltip = "Read the param config file again, into everything that "
                    "shares it",
         .enabled = app_param_config_on(app_data),

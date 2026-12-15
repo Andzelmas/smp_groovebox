@@ -63,6 +63,64 @@ size_t str_utf8_copy(char *out, size_t cap, const char *src, size_t len) {
     return len;
 }
 
+size_t str_utf8_len(const unsigned char *p, const unsigned char *end) {
+    size_t avail = (size_t)(end - p);
+    unsigned char c = p[0];
+    size_t len;
+    if (c < 0x80)
+        return 1;
+    if (c >= 0xC2 && c <= 0xDF)
+        len = 2;
+    else if (c >= 0xE0 && c <= 0xEF)
+        len = 3;
+    else if (c >= 0xF0 && c <= 0xF4)
+        len = 4;
+    else
+        return 0;
+    if (avail < len)
+        return 0;
+    for (size_t i = 1; i < len; i++)
+        if ((p[i] & 0xC0) != 0x80)
+            return 0;
+    // overlong, a surrogate, above U+10FFFF
+    if ((c == 0xE0 && p[1] < 0xA0) || (c == 0xED && p[1] >= 0xA0) ||
+        (c == 0xF0 && p[1] < 0x90) || (c == 0xF4 && p[1] >= 0x90))
+        return 0;
+    return len;
+}
+
+bool str_utf8_valid(const char *s, size_t len) {
+    const unsigned char *p = (const unsigned char *)s, *end = p + len;
+    while (p < end) {
+        size_t k = str_utf8_len(p, end);
+        if (!k)
+            return false;
+        p += k;
+    }
+    return true;
+}
+
+bool str_name_valid(const char *s, size_t max) {
+    if (!s)
+        return false;
+    size_t len = strlen(s);
+    if (len == 0 || len > max)
+        return false;
+    const unsigned char *p = (const unsigned char *)s, *end = p + len;
+    while (p < end) {
+        size_t k = str_utf8_len(p, end);
+        if (!k)
+            return false;
+        if (k == 1 && (p[0] < 0x20 || p[0] == 0x7F || p[0] == '/'))
+            return false;
+        // U+0080 - U+009F, the C1 controls
+        if (k == 2 && p[0] == 0xC2 && p[1] < 0xA0)
+            return false;
+        p += k;
+    }
+    return true;
+}
+
 bool str_segment_next(const char *s, char sep, size_t *pos, const char **seg,
                       size_t *len) {
     if (!s || !pos)

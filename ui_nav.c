@@ -273,6 +273,8 @@ DataActionResult ui_nav_action_run_text(UI_LAYER *ui_layer, const UI_NAV_ACTION 
     DataActionReq req = {0};
     if(action && action->action.type == DATA_ACTION_SAVE)
         req.save.name = text;
+    else if(action && action->action.type == DATA_ACTION_RENAME)
+        req.rename.name = text;
     else
         req.add_file_path.path = text;
     return ui_nav_action_req_run(ui_layer, action, &req, out_new);

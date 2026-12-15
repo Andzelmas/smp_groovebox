@@ -22,6 +22,14 @@ uint32_t str_numbered_name(char *out, size_t cap, const char *name,
 // Returns the bytes written without the NUL
 size_t str_utf8_copy(char *out, size_t cap, const char *src, size_t len);
 
+// bytes of the valid UTF-8 sequence at p, 0 when it is not one
+size_t str_utf8_len(const unsigned char *p, const unsigned char *end);
+// the first len bytes of s are UTF-8 throughout
+bool str_utf8_valid(const char *s, size_t len);
+// a name a user gave: 1 to max bytes of UTF-8, no control character and no
+// '/' (a path segment)
+bool str_name_valid(const char *s, size_t max);
+
 // the next segment of s split at sep, from *pos on, an empty one skipped
 // ("a//b" is "a/b"): where it starts and its length, not NUL terminated. *pos
 // moves past it and its sep. false when none is left. A sep of '\0' makes s
