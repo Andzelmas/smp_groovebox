@@ -1197,7 +1197,7 @@ int main() {
         }
 
         // system messages
-        printf("\nNavigate with h,j,k,l. Change param values with -/+. "
+        printf("\nNavigate with h,j,k,l.\nChange param values with -/+.\n"
                "Open actions with Tab. Edit a clip's notes with e\n");
         printf("\nMessages:\n");
         if (action_status_msg[0])
