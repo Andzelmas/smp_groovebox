@@ -691,8 +691,15 @@ static void helper_notes_render(UI_LAYER *ui_layer, const NOTES_VIEW *view, cons
         printf(" | %zu past the end", f->past_end);
     char length[32];
     helper_notes_length_text(s->length, f->step, length, sizeof(length));
-    printf("\nNew notes: octave %d, velocity %d, length %s\n%*s", view->tracker.octave,
-           (int)s->velocity, length, NOTES_LABEL_W, "");
+    printf("\nNew notes: octave %d, velocity %d, length %s", view->tracker.octave,
+           (int)s->velocity, length);
+    uint32_t jump = ui_nav_note_session_jump_steps(s);
+    printf("\n");
+    if (jump)
+        printf("jump %u step%s", jump, jump == 1 ? "" : "s");
+    else
+        printf("jump a bar");
+    printf("%s\n%*s", tr->enter_jumps ? ", after notes" : "", NOTES_LABEL_W, "");
     for (uint32_t c = 0; c < tr->lanes; c++) {
         char head[16];
         snprintf(head, sizeof(head), "lane %u", tr->first_lane + c + 1);
@@ -737,9 +744,9 @@ static void helper_notes_render(UI_LAYER *ui_layer, const NOTES_VIEW *view, cons
             printf(", %u ticks after the row", ev->start % f->step);
         printf("\n");
     }
-    printf("\nq2w3er5t6y7u i9o0p note  hjkl move  J/K bar  g/G first/last  </> octave\n"
-           "[/] steps a beat  -/+ velocity  ,/. length  x delete  f follow\n"
-           "SPACE launch / stop  Tab actions  m mark  ` marks  ESC back\n");
+    printf("\nq2w3er5t6y7u i9o0p note  hjkl move  J/K jump  g/G first/last  </> octave\n"
+           "[/] steps a beat  ;/' jump  -/+ velocity  ,/. length  x delete  f follow\n"
+           "SPACE launch / stop  \" jump after notes  Tab actions  m mark  ` marks  ESC back\n");
     printf("\nMessages:\n");
     if (msg[0])
         printf("%s\n", msg);
@@ -840,6 +847,13 @@ static ViewNext helper_notes_key(UI_LAYER *ui_layer, UI_STATE *state, NOTES_VIEW
     case '[':
     case ']':
         ui_nav_note_session_zoom(s, input == '[' ? -1 : 1);
+        break;
+    case ';':
+    case '\'':
+        ui_nav_note_session_jump(s, input == ';' ? -1 : 1);
+        break;
+    case '"':
+        tr->enter_jumps = !tr->enter_jumps;
         break;
     case '-':
     case '+':

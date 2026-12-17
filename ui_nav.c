@@ -1088,7 +1088,20 @@ bool ui_nav_clip_toggle_action(UI_LAYER *ui_layer, ContextId clip, UI_NAV_ACTION
 static const uint32_t ui_nav_note_steps[] = {1, 2, 3, 4, 6, 8, 12, 16};
 #define UI_NAV_NOTE_ZOOMS (sizeof(ui_nav_note_steps) / sizeof(ui_nav_note_steps[0]))
 #define UI_NAV_NOTE_ZOOM_FIRST 3
+// 0 is a bar
+static const uint32_t ui_nav_note_jumps[] = {1, 2, 3, 4, 6, 8, 12, 16, 0};
+#define UI_NAV_NOTE_JUMPS (sizeof(ui_nav_note_jumps) / sizeof(ui_nav_note_jumps[0]))
+#define UI_NAV_NOTE_JUMP_FIRST (UI_NAV_NOTE_JUMPS - 1)
 #define UI_NAV_VELOCITY_FIRST 100
+
+// *at by places, kept in 0..count - 1. false when it did not change
+static bool ui_nav_place_by(uint32_t *at, int by, size_t count){
+    int64_t to = ui_nav_clamp((int64_t)*at + by, 0, (int64_t)count - 1);
+    if(to == *at)
+        return false;
+    *at = (uint32_t)to;
+    return true;
+}
 
 uint32_t ui_nav_note_session_steps(const UI_NAV_NOTE_SESSION *session){
     return ui_nav_note_steps[session && session->zoom < UI_NAV_NOTE_ZOOMS ? session->zoom
@@ -1096,13 +1109,16 @@ uint32_t ui_nav_note_session_steps(const UI_NAV_NOTE_SESSION *session){
 }
 
 bool ui_nav_note_session_zoom(UI_NAV_NOTE_SESSION *session, int by){
-    if(!session)
-        return false;
-    int64_t zoom = ui_nav_clamp((int64_t)session->zoom + by, 0, UI_NAV_NOTE_ZOOMS - 1);
-    if(zoom == session->zoom)
-        return false;
-    session->zoom = (uint32_t)zoom;
-    return true;
+    return session && ui_nav_place_by(&session->zoom, by, UI_NAV_NOTE_ZOOMS);
+}
+
+uint32_t ui_nav_note_session_jump_steps(const UI_NAV_NOTE_SESSION *session){
+    return ui_nav_note_jumps[session && session->jump < UI_NAV_NOTE_JUMPS ? session->jump
+                                                                          : UI_NAV_NOTE_JUMP_FIRST];
+}
+
+bool ui_nav_note_session_jump(UI_NAV_NOTE_SESSION *session, int by){
+    return session && ui_nav_place_by(&session->jump, by, UI_NAV_NOTE_JUMPS);
 }
 
 static uint32_t ui_nav_beat_ticks(const DataSeqPlayhead *playhead){
@@ -1134,6 +1150,7 @@ bool ui_nav_note_session_open(UI_LAYER *ui_layer, UI_NAV_NOTE_SESSION *session,
     *session = (UI_NAV_NOTE_SESSION){.clip = clip,
                                      .window = {.high = UI_NAV_PITCH_MAX},
                                      .zoom = UI_NAV_NOTE_ZOOM_FIRST,
+                                     .jump = UI_NAV_NOTE_JUMP_FIRST,
                                      .velocity = UI_NAV_VELOCITY_FIRST};
     session->length = ui_nav_note_session_step(session, ui_nav_beat_ticks(&playhead));
     return true;
@@ -1224,14 +1241,24 @@ static int64_t ui_nav_ticks_of(int64_t count, uint32_t unit){
     return ui_nav_clamp(count, -most, most) * unit;
 }
 
-void ui_nav_note_session_move(UI_NAV_NOTE_SESSION *session, int64_t rows, int64_t bars){
+// ticks a jump spans, at most UINT32_MAX
+static uint32_t ui_nav_note_jump_ticks(const UI_NAV_NOTE_SESSION *session){
+    const UI_NAV_NOTE_FRAME *f = &session->frame;
+    uint32_t steps = ui_nav_note_session_jump_steps(session);
+    if(!steps)
+        return f->bar ? f->bar : 4 * DATA_SEQ_PPQ;
+    uint64_t ticks = (uint64_t)steps * ui_nav_frame_step(f);
+    return ticks < UINT32_MAX ? (uint32_t)ticks : UINT32_MAX;
+}
+
+void ui_nav_note_session_move(UI_NAV_NOTE_SESSION *session, int64_t rows, int64_t jumps){
     if(!session)
         return;
     const UI_NAV_NOTE_FRAME *f = &session->frame;
     uint32_t step = ui_nav_frame_step(f);
     uint32_t row_tick = session->cursor.tick - session->cursor.tick % step;
     ui_nav_note_session_go(session, (int64_t)row_tick + ui_nav_ticks_of(rows, step) +
-                                        ui_nav_ticks_of(bars, f->bar ? f->bar : 4 * DATA_SEQ_PPQ));
+                                        ui_nav_ticks_of(jumps, ui_nav_note_jump_ticks(session)));
 }
 
 DataActionResult ui_nav_note_session_velocity(UI_LAYER *ui_layer,
@@ -1460,8 +1487,12 @@ DataActionResult ui_nav_tracker_enter(UI_LAYER *ui_layer, UI_NAV_TRACKER *tracke
             s->cursor.id = note.id;
         }
     }
-    if(result == DATA_ACTION_OK && !s->follow)
-        ui_nav_note_session_go(s, (int64_t)row_tick + step);
+    if(result == DATA_ACTION_OK && !s->follow){
+        if(tracker->enter_jumps)
+            ui_nav_note_session_move(s, 0, 1);
+        else
+            ui_nav_note_session_go(s, (int64_t)row_tick + step);
+    }
     return result;
 }
 

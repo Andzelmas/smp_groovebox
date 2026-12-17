@@ -471,6 +471,7 @@ typedef struct _ui_nav_note_session{
     UI_NAV_NOTE_WINDOW window;
     UI_NAV_NOTE_CURSOR cursor;
     uint32_t zoom; // see ui_nav_note_session_steps
+    uint32_t jump; // see ui_nav_note_session_jump_steps
     bool follow;   // the cursor moves with the playhead
     // what a new note gets: the last note entered or edited's
     int32_t velocity;
@@ -478,8 +479,8 @@ typedef struct _ui_nav_note_session{
     UI_NAV_NOTE_FRAME frame;
 } UI_NAV_NOTE_SESSION;
 
-// on clip, at 4 steps a beat, velocity 100, a step long. false when clip has
-// no playhead
+// on clip, at 4 steps a beat, a jump of a bar, velocity 100, a step long.
+// false when clip has no playhead
 bool ui_nav_note_session_open(UI_LAYER *ui_layer, UI_NAV_NOTE_SESSION *session,
                               ContextId clip);
 
@@ -501,14 +502,20 @@ uint32_t ui_nav_note_session_steps(const UI_NAV_NOTE_SESSION *session);
 // by places along those. false when it did not change
 bool ui_nav_note_session_zoom(UI_NAV_NOTE_SESSION *session, int by);
 
+// steps a jump spans: 1, 2, 3, 4, 6, 8, 12 or 16, 0 for a bar
+uint32_t ui_nav_note_session_jump_steps(const UI_NAV_NOTE_SESSION *session);
+
+// by places along those. false when it did not change
+bool ui_nav_note_session_jump(UI_NAV_NOTE_SESSION *session, int by);
+
 // The moves and edits below work on what the last layout found. A move puts
 // the cursor on no note until the next layout.
 
 // the cursor to the row holding tick, kept in the clip; following stops
 void ui_nav_note_session_go(UI_NAV_NOTE_SESSION *session, int64_t tick);
 
-// the cursor rows and bars on from its row (back when negative), as go
-void ui_nav_note_session_move(UI_NAV_NOTE_SESSION *session, int64_t rows, int64_t bars);
+// the cursor rows and jumps on from its row (back when negative), as go
+void ui_nav_note_session_move(UI_NAV_NOTE_SESSION *session, int64_t rows, int64_t jumps);
 
 // the note under the cursor's velocity by by, or the new notes' when on
 // none; 1-127
@@ -548,6 +555,7 @@ typedef struct _ui_nav_tracker{
     uint32_t lanes;      // columns the last layout made
     size_t count;        // notes the window showed, laid out up to the cap
     int octave;          // of note keys: its C is pitch (octave + 1) * 12, -1..9
+    bool enter_jumps;    // enter moves the cursor a jump, not a row
 } UI_NAV_TRACKER;
 
 // open tracker on clip after closing the clip it holds. The tracker kept for
@@ -582,8 +590,8 @@ bool ui_nav_tracker_octave(UI_NAV_TRACKER *tracker, int by);
 
 // a note key: the note under the cursor takes pitch, else a new note with the
 // session's velocity and length goes in at the cursor's row and lane
-// (ui_nav_note_lane_insert). Then a row down, unless following. ERR_INVALID
-// for a pitch past 127
+// (ui_nav_note_lane_insert). Then a row down (a jump with enter_jumps), unless
+// following. ERR_INVALID for a pitch past 127
 DataActionResult ui_nav_tracker_enter(UI_LAYER *ui_layer, UI_NAV_TRACKER *tracker,
                                       uint16_t pitch);
 
