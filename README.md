@@ -1,6 +1,6 @@
 # smp_groovebox
 ## What is this, right now
-A terminal-based CLAP/LV2 instrument rack for Linux, with latency-compensated routing and transport/MIDI-clock sync, built on a UI-independent core.
+A terminal-based MIDI sequencer, CLAP/LV2 instrument rack for Linux, with latency-compensated routing and transport/MIDI-clock sync, built on a UI-independent core.
 
 The main goal was always to separate the UI from the rest of the code.
 
