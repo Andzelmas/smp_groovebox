@@ -10,15 +10,19 @@ Developers can use the code to create their own projects for Raspberry Pi or oth
 A hackable linux groovebox engine for DIY hardware and custom interfaces.
 
 ## What is there
+A MIDI sequencer. Notes can be placed, velocity changed - no automation/parameter sequencing yet.
+Default cli UI shows the sequencer as a tracker. Helper functions in ui_nav are also tailored to make a UI for a tracker.
+However, the sequencer is generic and can be represented as a piano roll for example (or anything else within reason).
+
 A native Linux C engine that hosts CLAP and LV2 plugins.
 
 There is latency compensation, MIDI clock and transport sync, plugin GUI windows, presets and song files.
 
-There is also a builtin synth - it is very minimalistic at this stage and uses oscillator lookup table code by Nigel Redmon here https://www.earlevel.com/main/2012/05/25/a-wavetable-oscillator-the-code/
+There is also a builtin synth - it is very minimalistic at this stage. It uses oscillator lookup table code by Nigel Redmon here https://www.earlevel.com/main/2012/05/25/a-wavetable-oscillator-the-code/
 
 The lv2 plugin loader uses adapted jalv lv2 host code by David Robillard, check it out here https://gitlab.com/drobilla/jalv
 
-The builtin sampler is a placeholder for one at this moment, not truly a sampler.
+The builtin sampler is a placeholder at this moment, not truly a sampler - a full sampler is coming though.
 
 ## What is missing
 Right now this is still in early development.
@@ -26,7 +30,8 @@ Right now this is still in early development.
 Code refactors will happen and can break your project code.
 
 To leave the "early development stage" the smp_groovebox needs:
-- A sequencer
+- Undo functionality
+- Automation to wrap up the sequencer
 - Recording capabilities
 - A library boundary - so using smp_groovebox public headers is safe and a refactor does not break a projects code. 
 - Control protocol (for communications over a socket)
