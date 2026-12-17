@@ -1308,14 +1308,6 @@ DataActionResult ui_nav_note_session_delete(UI_LAYER *ui_layer, UI_NAV_NOTE_SESS
     return result;
 }
 
-DataActionResult ui_nav_note_session_quantize(UI_LAYER *ui_layer, UI_NAV_NOTE_SESSION *session){
-    UI_NAV_ACTION quantize;
-    if(!session ||
-       !ui_nav_context_action_find(ui_layer, session->clip, DATA_ACTION_QUANTIZE, &quantize))
-        return DATA_ACTION_ERR_INVALID;
-    return ui_nav_action_run_number(ui_layer, &quantize, ui_nav_note_session_steps(session), NULL);
-}
-
 UI_NAV_NOTE_POSITION ui_nav_note_position(const UI_NAV_NOTE_FRAME *frame, uint32_t tick){
     uint32_t beat = frame->beat ? frame->beat : DATA_SEQ_PPQ;
     uint32_t bar = frame->bar ? frame->bar : 4 * beat;

@@ -524,10 +524,6 @@ DataActionResult ui_nav_note_session_length(UI_LAYER *ui_layer, UI_NAV_NOTE_SESS
 // remove the note under the cursor. OK on none
 DataActionResult ui_nav_note_session_delete(UI_LAYER *ui_layer, UI_NAV_NOTE_SESSION *session);
 
-// the clip's DATA_ACTION_QUANTIZE to the session's steps a beat. ERR_INVALID
-// when the clip has none
-DataActionResult ui_nav_note_session_quantize(UI_LAYER *ui_layer, UI_NAV_NOTE_SESSION *session);
-
 // a tick's bar, beat and step in the frame's meter and step, each from 1
 typedef struct _ui_nav_note_position{
     uint32_t bar;
