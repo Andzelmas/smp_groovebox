@@ -40,8 +40,10 @@ typedef struct _notes_view{
     UI_NAV_TRACKER tracker;
 } NOTES_VIEW;
 
-// the main view, a grid, then the action view or a list
+// the main view, a grid, then the action view, a list or the marks
 #define MODES_MAX 3
+// contexts the user can mark, the oldest drops off past it
+#define MARKS_MAX 9
 
 // the open views (Ui_Modes), the top one draws the frame and gets the keys
 typedef struct _mode_stack{
@@ -85,6 +87,9 @@ typedef enum{
     VIEW_OPEN_ACTIONS,
     // closes, the list session it started opens instead
     VIEW_TO_LIST,
+    VIEW_OPEN_MARKS,
+    // every view over the main one closes
+    VIEW_TO_MAIN,
 } ViewNext;
 
 struct termios orig_termios;
@@ -120,7 +125,9 @@ enum UiPurpose{
     // the notes grid's clip: its edits redraw the grid, each clip keeps its grid
     UI_PURPOSE_NOTES = 5,
     // each action's list opens again as it was left
-    UI_PURPOSE_LIST = 6
+    UI_PURPOSE_LIST = 6,
+    // the marked contexts under the root, oldest first
+    UI_PURPOSE_MARKS = 7
 };
 
 // navigation modes, a view each
@@ -128,11 +135,13 @@ enum UiPurpose{
 // action - the focus's actions, the shown list's letters run one
 // list - an action's argument is being picked from a live list
 // notes - a clip's notes grid, every key is the grid's
+// marks - the marked contexts, a digit makes one current
 enum Ui_Modes{
     UI_MODE_STANDARD = 1,
     UI_MODE_ACTION = 2,
     UI_MODE_LIST = 3,
-    UI_MODE_NOTES = 4
+    UI_MODE_NOTES = 4,
+    UI_MODE_MARKS = 5
 };
 
 static size_t helper_mode_top(const MODE_STACK *stack) {
@@ -730,7 +739,7 @@ static void helper_notes_render(UI_LAYER *ui_layer, const NOTES_VIEW *view, cons
     }
     printf("\nq2w3er5t6y7u i9o0p note  hjkl move  J/K bar  g/G first/last  </> octave\n"
            "[/] steps a beat  -/+ velocity  ,/. length  x delete  f follow\n"
-           "SPACE launch / stop  Tab actions  ESC back\n");
+           "SPACE launch / stop  Tab actions  m mark  ` marks  ESC back\n");
     printf("\nMessages:\n");
     if (msg[0])
         printf("%s\n", msg);
@@ -747,9 +756,41 @@ static void helper_notes_launch_stop(UI_LAYER *ui_layer, const NOTES_VIEW *view,
                              helper_action_label(&action.action), msg, cap);
 }
 
+// mark context, or unmark it when it is marked
+static void helper_mark_toggle(UI_LAYER *ui_layer, UI_STATE *state, ContextId context,
+                               char *msg, size_t cap) {
+    UI_NAV_CONTEXT_INFO info;
+    if (!ui_nav_context_info_get(ui_layer, context, &info))
+        return;
+    ContextId root = ui_layer_state_root_return(ui_layer);
+    UI_TARGET_LIST *marks = ui_layer_nav_target_list_begin(state, root, UI_PURPOSE_MARKS);
+    if (!marks) {
+        snprintf(msg, cap, "Mark: not available.");
+        return;
+    }
+    if (ui_layer_target_list_remove_id(marks, context) > 0) {
+        snprintf(msg, cap, "%s unmarked.", info.name);
+    } else {
+        UI_NAV_CONTEXT_INFO dropped = {.name = NULL};
+        if (ui_layer_nav_target_list_count(marks) >= ui_layer_nav_target_list_capacity(marks)) {
+            ui_nav_context_info_get(ui_layer, ui_layer_nav_target_list_get(marks, 0), &dropped);
+            ui_layer_nav_target_list_remove(marks, 0);
+        }
+        if (ui_layer_nav_target_list_add(marks, context) != UI_TARGET_LIST_ADD_SUCCESS)
+            snprintf(msg, cap, "Mark: not available.");
+        else if (dropped.name)
+            snprintf(msg, cap, "%s marked as %zu, %s dropped.", info.name,
+                     ui_layer_nav_target_list_count(marks), dropped.name);
+        else
+            snprintf(msg, cap, "%s marked as %zu.", info.name,
+                     ui_layer_nav_target_list_count(marks));
+    }
+    ui_layer_nav_target_list_end(state);
+}
+
 // act on one key of the grid
-static ViewNext helper_notes_key(UI_LAYER *ui_layer, NOTES_VIEW *view, int input, char *msg,
-                                 size_t cap) {
+static ViewNext helper_notes_key(UI_LAYER *ui_layer, UI_STATE *state, NOTES_VIEW *view,
+                                 int input, char *msg, size_t cap) {
     UI_NAV_TRACKER *tr = &view->tracker;
     UI_NAV_NOTE_SESSION *s = &tr->notes;
     const char *piano = input > 0 && input < 128 ? strchr(notes_piano, input) : NULL;
@@ -771,6 +812,11 @@ static ViewNext helper_notes_key(UI_LAYER *ui_layer, NOTES_VIEW *view, int input
         return VIEW_CLOSE;
     case '\t':
         return VIEW_OPEN_ACTIONS;
+    case '`':
+        return VIEW_OPEN_MARKS;
+    case 'm':
+        helper_mark_toggle(ui_layer, state, s->clip, msg, cap);
+        return VIEW_STAY;
     case 'h':
     case 'l':
         ui_nav_tracker_lane(tr, input == 'h' ? -1 : 1);
@@ -826,8 +872,8 @@ static ViewNext helper_notes_key(UI_LAYER *ui_layer, NOTES_VIEW *view, int input
 
 // one frame of the notes grid, as helper_list_session_frame. Closing, its
 // message is in msg
-static ViewNext helper_notes_frame(UI_LAYER *ui_layer, NOTES_VIEW *view, const VIEWS_SYNC *sync,
-                                   char *msg, size_t msg_cap) {
+static ViewNext helper_notes_frame(UI_LAYER *ui_layer, UI_STATE *state, NOTES_VIEW *view,
+                                   const VIEWS_SYNC *sync, char *msg, size_t msg_cap) {
     if (!helper_notes_layout(ui_layer, view)) {
         snprintf(msg, msg_cap, "Notes: the clip is gone.");
         return VIEW_CLOSE;
@@ -839,7 +885,7 @@ static ViewNext helper_notes_frame(UI_LAYER *ui_layer, NOTES_VIEW *view, const V
     msg[0] = '\0';
     if (input == EOF)
         return VIEW_CLOSE;
-    return helper_notes_key(ui_layer, view, input, msg, msg_cap);
+    return helper_notes_key(ui_layer, state, view, input, msg, msg_cap);
 }
 
 // dispatch to the function that knows how to collect that action's arguments.
@@ -990,6 +1036,91 @@ static ViewNext helper_action_view_frame(UI_LAYER *ui_layer, UI_STATE *state,
     return VIEW_STAY;
 }
 
+// context's parents below the root, outermost first: "Sequencer / Track_1"
+static void helper_context_path(UI_LAYER *ui_layer, ContextId context, char *out, size_t cap) {
+    ContextId root = ui_layer_state_root_return(ui_layer);
+    ContextId chain[16];
+    size_t n = 0;
+    for (ContextId p = ui_layer_context_parent_return(ui_layer, context);
+         n < 16 && p != root && ui_layer_context_valid(ui_layer, p);
+         p = ui_layer_context_parent_return(ui_layer, p))
+        chain[n++] = p;
+    out[0] = '\0';
+    size_t len = 0;
+    while (n-- > 0) {
+        UI_NAV_CONTEXT_INFO info;
+        if (!ui_nav_context_info_get(ui_layer, chain[n], &info))
+            continue;
+        int w = snprintf(out + len, cap - len, "%s%s", len ? " / " : "", info.name);
+        if (w < 0 || (size_t)w >= cap - len)
+            break;
+        len += (size_t)w;
+    }
+}
+
+// a row per mark, the one you are in highlighted, its path cut to the terminal's width
+static void helper_marks_view_render(UI_LAYER *ui_layer, const ContextId *marks, size_t count,
+                                     ContextId here, const char *msg) {
+    printf("----| Marks |----\n\n");
+    if (count == 0)
+        printf("(no marks)\n");
+
+    const char *names[MARKS_MAX];
+    int name_w = 0;
+    for (size_t i = 0; i < count; i++) {
+        UI_NAV_CONTEXT_INFO info;
+        names[i] = ui_nav_context_info_get(ui_layer, marks[i], &info) ? info.name : "?";
+        int len = (int)strlen(names[i]);
+        if (len > name_w)
+            name_w = len;
+    }
+    unsigned term_rows, term_cols;
+    helper_term_size(&term_rows, &term_cols);
+    // "n  " before the name, two spaces after it, the last column left free
+    int path_cols = (int)term_cols - name_w - 6;
+    for (size_t i = 0; i < count; i++) {
+        char path[256];
+        helper_context_path(ui_layer, marks[i], path, sizeof(path));
+        bool at = marks[i] == here;
+        printf("%s%zu  %-*s%s  %.*s\n", at ? "\e[7m" : "", i + 1, name_w, names[i],
+               at ? "\e[27m" : "", path_cols > 0 ? helper_text_fit(path, path_cols) : 0, path);
+    }
+    printf("\nJump to a mark with 1-9, m marks or unmarks where you are, ` or ESC back\n");
+    printf("\nMessages:\n");
+    if (msg[0])
+        printf("%s\n", msg);
+}
+
+// one frame of the marks view, as helper_list_session_frame. here is where the
+// view below it is
+static ViewNext helper_marks_view_frame(UI_LAYER *ui_layer, UI_STATE *state, ContextId here,
+                                        const VIEWS_SYNC *sync, char *msg, size_t msg_cap) {
+    ContextId root = ui_layer_state_root_return(ui_layer);
+    ContextId marks[MARKS_MAX];
+    size_t count = 0;
+    UI_TARGET_LIST *list = ui_layer_nav_target_list_begin(state, root, UI_PURPOSE_MARKS);
+    if (list) {
+        for (; count < MARKS_MAX && count < ui_layer_nav_target_list_count(list); count++)
+            marks[count] = ui_layer_nav_target_list_get(list, count);
+        ui_layer_nav_target_list_end(state);
+    }
+    helper_marks_view_render(ui_layer, marks, count, here, msg);
+
+    int input = helper_input_wait(sync);
+    if (input == INPUT_WAIT_REDRAW)
+        return VIEW_STAY;
+    msg[0] = '\0';
+    if (input == EOF || input == '\e' || input == '`')
+        return VIEW_CLOSE;
+    if (input == 'm')
+        helper_mark_toggle(ui_layer, state, here, msg, msg_cap);
+    else if (input >= '1' && input <= '9' && (size_t)(input - '1') < count &&
+             ui_nav_purpose_context_set(ui_layer, state, root, UI_PURPOSE_CURRENT,
+                                        marks[input - '1']))
+        return VIEW_TO_MAIN;
+    return VIEW_STAY;
+}
+
 static void helper_program_destroy(UI_LAYER* ui_layer, UI_STATE** states, size_t states_capacity){
     ui_layer_destroy(ui_layer, states, states_capacity);
 
@@ -1015,6 +1146,15 @@ static bool helper_view_focus(UI_LAYER *ui_layer, size_t mode, UI_STATE *state,
     return false;
 }
 
+static void helper_view_close_top(UI_LAYER *ui_layer, UI_STATE *state, MODE_STACK *modes,
+                                  NOTES_VIEW *notes, UI_NAV_LIST_SESSION *session) {
+    if (helper_mode_top(modes) == UI_MODE_NOTES)
+        helper_notes_close(ui_layer, state, notes);
+    else if (helper_mode_top(modes) == UI_MODE_LIST)
+        ui_nav_list_session_end(ui_layer, state, UI_PURPOSE_LIST, session);
+    helper_mode_pop(modes);
+}
+
 // do what the top view's frame asked
 static void helper_view_next(UI_LAYER *ui_layer, UI_STATE *state, MODE_STACK *modes,
                              ViewNext next, NOTES_VIEW *notes, UI_NAV_LIST_SESSION *session,
@@ -1023,11 +1163,11 @@ static void helper_view_next(UI_LAYER *ui_layer, UI_STATE *state, MODE_STACK *mo
     case VIEW_STAY:
         break;
     case VIEW_CLOSE:
-        if (helper_mode_top(modes) == UI_MODE_NOTES)
-            helper_notes_close(ui_layer, state, notes);
-        else if (helper_mode_top(modes) == UI_MODE_LIST)
-            ui_nav_list_session_end(ui_layer, state, UI_PURPOSE_LIST, session);
-        helper_mode_pop(modes);
+        helper_view_close_top(ui_layer, state, modes, notes, session);
+        break;
+    case VIEW_TO_MAIN:
+        while (modes->depth > 1)
+            helper_view_close_top(ui_layer, state, modes, notes, session);
         break;
     case VIEW_OPEN_NOTES:
         helper_mode_push(modes, UI_MODE_NOTES);
@@ -1039,6 +1179,9 @@ static void helper_view_next(UI_LAYER *ui_layer, UI_STATE *state, MODE_STACK *mo
     case VIEW_TO_LIST:
         helper_mode_pop(modes);
         helper_mode_push(modes, UI_MODE_LIST);
+        break;
+    case VIEW_OPEN_MARKS:
+        helper_mode_push(modes, UI_MODE_MARKS);
         break;
     }
 }
@@ -1085,6 +1228,7 @@ int main() {
         current_list, (UiStalePolicy){.mode = UI_STALE_TO_SOURCE});
     ui_layer_nav_target_list_add(current_list, id_root);
     ui_layer_nav_target_list_end(state_main);
+    ui_layer_state_entry_set(state_main, id_root, UI_PURPOSE_MARKS, MARKS_MAX);
 
     MODE_STACK modes = {.modes = {UI_MODE_STANDARD}, .depth = 1};
     ACTION_VIEW action_view = {0};
@@ -1135,8 +1279,8 @@ int main() {
         if (mode != UI_MODE_STANDARD) {
             ViewNext next = VIEW_CLOSE;
             if (mode == UI_MODE_NOTES) {
-                next = helper_notes_frame(ui_layer, &notes_view, &views_sync, action_status_msg,
-                                          sizeof(action_status_msg));
+                next = helper_notes_frame(ui_layer, state_main, &notes_view, &views_sync,
+                                          action_status_msg, sizeof(action_status_msg));
             } else if (mode == UI_MODE_LIST) {
                 next = helper_list_session_frame(ui_layer, &list_session, &views_sync,
                                                  action_status_msg, sizeof(action_status_msg));
@@ -1147,6 +1291,12 @@ int main() {
                     next = helper_action_view_frame(
                         ui_layer, state_main, &action_view, focus, path_end, &list_session,
                         &views_sync, action_status_msg, sizeof(action_status_msg));
+            } else if (mode == UI_MODE_MARKS) {
+                ContextId here = modes.modes[modes.depth - 2] == UI_MODE_NOTES
+                                     ? notes_view.tracker.notes.clip
+                                     : state_main_context_current;
+                next = helper_marks_view_frame(ui_layer, state_main, here, &views_sync,
+                                               action_status_msg, sizeof(action_status_msg));
             }
             helper_view_next(ui_layer, state_main, &modes, next, &notes_view, &list_session,
                              &action_view);
@@ -1198,7 +1348,8 @@ int main() {
 
         // system messages
         printf("\nNavigate with h,j,k,l.\nChange param values with -/+.\n"
-               "Open actions with Tab. Edit a clip's notes with e\n");
+               "Open actions with Tab. Edit a clip's notes with e\n"
+               "Mark where you are with m, see the marks with `\n");
         printf("\nMessages:\n");
         if (action_status_msg[0])
             printf("%s\n", action_status_msg);
@@ -1219,6 +1370,14 @@ int main() {
             case '\t':
                 helper_view_next(ui_layer, state_main, &modes, VIEW_OPEN_ACTIONS, &notes_view,
                                  &list_session, &action_view);
+                break;
+            case '`':
+                helper_view_next(ui_layer, state_main, &modes, VIEW_OPEN_MARKS, &notes_view,
+                                 &list_session, &action_view);
+                break;
+            case 'm':
+                helper_mark_toggle(ui_layer, state_main, state_main_context_current,
+                                   action_status_msg, sizeof(action_status_msg));
                 break;
             case '-':
                 helper_action_do_adjust_value_direct(
