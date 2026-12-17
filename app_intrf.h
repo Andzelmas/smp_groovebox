@@ -78,6 +78,20 @@ uint64_t nav_cx_group_key(APP_INTRF* app_intrf, ContextId context);
 // the latency the context adds in frames, 0 for none
 uint32_t nav_cx_latency(APP_INTRF* app_intrf, ContextId context);
 
+// SEQUENCER EVENTS - see data_seq.h. A context with them (a clip) answers a
+// tick range query; 0 for one without
+size_t nav_cx_seq_query(APP_INTRF *app_intrf, ContextId context, uint32_t from,
+                        uint32_t to, uint32_t kinds, DataSeqEvent *out,
+                        size_t cap);
+// apply a batch of edits, all or none. Synchronously reconciles like
+// nav_cx_action_do, so the context's CX_CHANGED is already in the log
+DataActionResult nav_cx_seq_edit(APP_INTRF *app_intrf, ContextId context,
+                                 DataSeqEdit *edits, size_t count);
+// where the context plays, read per frame. false (*out zeroed) for a context
+// without one
+bool nav_cx_playhead(APP_INTRF *app_intrf, ContextId context,
+                     DataSeqPlayhead *out);
+
 // ACTIONS - see data_actions.h for the full contract and struct docs. Three
 // step flow, every buffer caller-owned (stack array or a single struct),
 // nothing here allocates:

@@ -1,4 +1,5 @@
 #include "json.h"
+#include "string_funcs.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -267,33 +268,6 @@ static char *json_buf_dup(JSON_PARSER *ps, size_t len) {
     return s;
 }
 
-// bytes of the valid UTF-8 sequence at p, 0 when it is not one
-static size_t json_utf8_len(const unsigned char *p, const unsigned char *end) {
-    size_t avail = (size_t)(end - p);
-    unsigned char c = p[0];
-    size_t len;
-    if (c < 0x80)
-        return 1;
-    if (c >= 0xC2 && c <= 0xDF)
-        len = 2;
-    else if (c >= 0xE0 && c <= 0xEF)
-        len = 3;
-    else if (c >= 0xF0 && c <= 0xF4)
-        len = 4;
-    else
-        return 0;
-    if (avail < len)
-        return 0;
-    for (size_t i = 1; i < len; i++)
-        if ((p[i] & 0xC0) != 0x80)
-            return 0;
-    // overlong, a surrogate, above U+10FFFF
-    if ((c == 0xE0 && p[1] < 0xA0) || (c == 0xED && p[1] >= 0xA0) ||
-        (c == 0xF0 && p[1] < 0x90) || (c == 0xF4 && p[1] >= 0x90))
-        return 0;
-    return len;
-}
-
 static size_t json_utf8_put(char *out, uint32_t cp) {
     if (cp < 0x80) {
         out[0] = (char)cp;
@@ -436,7 +410,7 @@ static bool json_scan_string(JSON_PARSER *ps, size_t *len) {
             json_fail(ps, q, "control character in a string");
             return false;
         }
-        size_t k = json_utf8_len(q, ps->end);
+        size_t k = str_utf8_len(q, ps->end);
         if (!k) {
             json_fail(ps, q, "invalid UTF-8");
             return false;
@@ -847,20 +821,6 @@ const char *json_as_string(const JSON_VAL *v) {
     return json_type(v) == JSON_STRING ? v->s : NULL;
 }
 
-// s is UTF-8 throughout, *len its bytes
-static bool json_utf8_valid(const char *s, size_t *len) {
-    size_t n = strlen(s);
-    const unsigned char *p = (const unsigned char *)s, *end = p + n;
-    while (p < end) {
-        size_t k = json_utf8_len(p, end);
-        if (!k)
-            return false;
-        p += k;
-    }
-    *len = n;
-    return true;
-}
-
 // keeps the first failure, the one the writers report
 static void json_mark(JSON_DOC *doc, const char *why) {
     if (doc && !doc->failed)
@@ -885,8 +845,8 @@ JSON_VAL *json_new_object(JSON_DOC *doc) { return json_new(doc, JSON_OBJECT); }
 JSON_VAL *json_new_array(JSON_DOC *doc) { return json_new(doc, JSON_ARRAY); }
 
 JSON_VAL *json_new_string(JSON_DOC *doc, const char *s) {
-    size_t len;
-    if (!s || !json_utf8_valid(s, &len)) {
+    size_t len = s ? strlen(s) : 0;
+    if (!s || !str_utf8_valid(s, len)) {
         json_mark(doc, s ? "a string that is not UTF-8" : "a NULL string");
         return NULL;
     }
@@ -992,8 +952,8 @@ bool json_set_root(JSON_DOC *doc, JSON_VAL *v) {
 bool json_obj_set(JSON_VAL *obj, const char *key, JSON_VAL *v) {
     if (!json_container_is(obj, JSON_OBJECT, v) || !json_placeable(obj->doc, v))
         return false;
-    size_t len;
-    if (!key || !json_utf8_valid(key, &len)) {
+    size_t len = key ? strlen(key) : 0;
+    if (!key || !str_utf8_valid(key, len)) {
         json_mark(obj->doc, key ? "a key that is not UTF-8" : "a NULL key");
         return false;
     }

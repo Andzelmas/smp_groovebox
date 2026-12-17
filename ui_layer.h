@@ -97,6 +97,26 @@ bool ui_layer_nav_target_list_resize(UI_TARGET_LIST* targets, size_t new_capacit
 void ui_layer_nav_target_list_end(UI_STATE* state);
 // --------------------------------------------------
 
+// MEMOS
+// --------------------------------------------------
+// a memo is a UI's own bytes kept on a context in a UI_STATE, under (context,
+// purpose, key): key tells apart memos of one purpose, 0 when one is enough.
+// ui_layer copies them in and out and never reads them. Memos are apart from
+// the entries: never a reference, so reconcile reports no change for one, and
+// dropped when ui_layer_state_reconcile sees their context removed
+
+// keep size bytes of data as the memo, replacing the one there. false, the old
+// one kept, when context is not valid, data is NULL, size is 0 or out of memory
+bool ui_layer_state_memo_set(UI_LAYER* ui_layer, UI_STATE* state, ContextId context,
+                             UiPurpose purpose, uint64_t key, const void* data, size_t size);
+// copy up to cap bytes of the memo into out. Returns its size, 0 when there is none
+size_t ui_layer_state_memo_get(UI_STATE* state, ContextId context, UiPurpose purpose,
+                               uint64_t key, void* out, size_t cap);
+// false when there is no such memo
+bool ui_layer_state_memo_remove(UI_STATE* state, ContextId context, UiPurpose purpose,
+                                uint64_t key);
+// --------------------------------------------------
+
 // STALE-CONTEXT RECONCILIATION
 // --------------------------------------------------
 // set the policy applied to a target list's items when one becomes stale
@@ -155,6 +175,22 @@ bool ui_layer_context_is_hidden(UI_LAYER* ui_layer, ContextId context);
 uint64_t ui_layer_context_group_key(UI_LAYER* ui_layer, ContextId context);
 // the latency the context adds in frames (e.g. a plugin), 0 for none
 uint32_t ui_layer_context_latency(UI_LAYER* ui_layer, ContextId context);
+
+// SEQUENCER EVENTS - pass-throughs to app_intrf's nav_cx_seq_* /
+// nav_cx_playhead, see data_seq.h.
+// the context's events overlapping [from, to) whose kind is in kinds: how
+// many match, up to cap written to out
+size_t ui_layer_context_seq_query(UI_LAYER *ui_layer, ContextId context,
+                                  uint32_t from, uint32_t to, uint32_t kinds,
+                                  DataSeqEvent *out, size_t cap);
+// apply a batch of edits, all or none, reconciled before it returns
+DataActionResult ui_layer_context_seq_edit(UI_LAYER *ui_layer,
+                                           ContextId context,
+                                           DataSeqEdit *edits, size_t count);
+// where the context plays, its length and meter - poll it per frame. false
+// (*out zeroed) for a context without one
+bool ui_layer_context_playhead(UI_LAYER *ui_layer, ContextId context,
+                               DataSeqPlayhead *out);
 
 // ACTIONS - thin pass-throughs to app_intrf's nav_cx_* (see data_actions.h
 // for the full contract and struct docs, and app_intrf.h for the flow).

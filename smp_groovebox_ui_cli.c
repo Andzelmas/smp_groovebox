@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -19,13 +20,36 @@
 #define VIEW_ROWS 21
 
 #define STATES_COUNT 2 // how many states on this program
-#define ACTION_SOURCES_COUNT 10 // contexts whose actions are gathered: hovered + ContexIds up to root Context
-#define MAX_ACTION_CANDIDATES (UI_NAV_CONTEXT_ACTIONS_MAX * ACTION_SOURCES_COUNT)
+// digit 0: the focus, 1..9: root down the path to the view's current context
+#define ACTION_LISTS_COUNT 10
 // while waiting for a key, pull fresh data from the ui_layer this often (ms)
 #define INPUT_WAIT_TICK_MS 30
 // helper_input_wait result when the screen has to be drawn again - not a key
 // (and not EOF, which is -1)
 #define INPUT_WAIT_REDRAW (-2)
+
+// the grid's size limits, whatever the terminal's
+#define NOTES_ROWS_MAX 256
+#define NOTES_LANES_MAX 32
+// the most notes one grid frame draws
+#define NOTES_DRAWN_MAX 4096
+
+// the notes grid of one clip: rows of steps, columns of lanes
+typedef struct _notes_view{
+    bool active;
+    UI_NAV_TRACKER tracker;
+} NOTES_VIEW;
+
+// the main view, a grid, then the action view, a list or the marks
+#define MODES_MAX 3
+// contexts the user can mark, the oldest drops off past it
+#define MARKS_MAX 9
+
+// the open views (Ui_Modes), the top one draws the frame and gets the keys
+typedef struct _mode_stack{
+    size_t modes[MODES_MAX];
+    size_t depth;
+} MODE_STACK;
 
 // the views helper_input_wait keeps in step with the data while no key is
 // pressed
@@ -36,24 +60,40 @@ typedef struct _views_sync{
     // ui_layer_wake_fd(ui_layer, INPUT_WAIT_TICK_MS), requested once at
     // startup; -1 if unavailable - helper_input_wait falls back to ticking
     int wake_fd;
+    NOTES_VIEW *notes;
+    const MODE_STACK *modes;
 } VIEWS_SYNC;
 
-// an action still reachable this drill round, plus where in its own label the
-// next letter search should resume from if it survives another narrow.
-typedef struct _action_candidate{
-    UI_NAV_ACTION entry;
-    size_t label_pos;   // resume position for the NEXT round's letter search
-    size_t letter_pos;  // where in the label THIS round's letter was found
-    char letter;         // this round's activation key, '\0' = unreachable
-                         // (disabled action, or its label ran out of letters)
-} ACTION_CANDIDATE;
+// one context's actions and the key that picks each
+typedef struct _action_list{
+    ContextId context;
+    UI_NAV_ACTION actions[UI_NAV_CONTEXT_ACTIONS_MAX];
+    char keys[UI_NAV_CONTEXT_ACTIONS_MAX];
+    size_t count;
+} ACTION_LIST;
+
+// every list of the focus's path, the shown one in full
+typedef struct _action_view{
+    ACTION_LIST lists[ACTION_LISTS_COUNT];
+    size_t shown;
+} ACTION_VIEW;
+
+// what a view's frame leaves to the main loop
+typedef enum{
+    VIEW_STAY,
+    VIEW_CLOSE,
+    // helper_notes_open has opened the grid on its clip
+    VIEW_OPEN_NOTES,
+    VIEW_OPEN_ACTIONS,
+    // closes, the list session it started opens instead
+    VIEW_TO_LIST,
+    VIEW_OPEN_MARKS,
+    // every view over the main one closes
+    VIEW_TO_MAIN,
+} ViewNext;
 
 struct termios orig_termios;
 struct termios raw_termios;
-
-// reserved letters for navigation. Only enforced while picking round-0
-// letters (see helper_action_candidates_assign_letters) 
-static char reserved_letters[] = {'-','+','j','k','h','l','q', '\0'};
 
 static void disableRawMode() {
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_termios);
@@ -81,131 +121,45 @@ enum UiPurpose{
     UI_PURPOSE_CURRENT = 3,
     // the rows drawn this frame, so a change to any of them - not only the
     // hovered one - makes reconcile report the view as changed
-    UI_PURPOSE_SHOWN = 4
+    UI_PURPOSE_SHOWN = 4,
+    // the notes grid's clip: its edits redraw the grid, each clip keeps its grid
+    UI_PURPOSE_NOTES = 5,
+    // each action's list opens again as it was left
+    UI_PURPOSE_LIST = 6,
+    // the marked contexts under the root, oldest first
+    UI_PURPOSE_MARKS = 7
 };
 
-// navigation modes
+// navigation modes, a view each
 // standard - where standard hjkl navigation works
-// action - where the user started selecting an action for a context
+// action - the focus's actions, the shown list's letters run one
 // list - an action's argument is being picked from a live list
+// notes - a clip's notes grid, every key is the grid's
+// marks - the marked contexts, a digit makes one current
 enum Ui_Modes{
     UI_MODE_STANDARD = 1,
     UI_MODE_ACTION = 2,
-    UI_MODE_LIST = 3
+    UI_MODE_LIST = 3,
+    UI_MODE_NOTES = 4,
+    UI_MODE_MARKS = 5
 };
 
-// pure: for each candidate, pick the round's activation letter by scanning
-// its label from label_pos onward for the first usable character. Disabled
-// actions, and a label with nothing left to try from label_pos, get letter
-// '\0' (never reachable by a keypress). Several candidates CAN land on the
-// same letter in one round by design - a matching keypress narrows to that
-// group and this function runs again for just them, continuing each one's
-// scan from just past the letter that matched (see
-// helper_action_candidates_filter_matching).
-static void helper_action_candidates_assign_letters(ACTION_CANDIDATE *candidates,
-                                                     size_t count,
-                                                     bool respect_nav_keys) {
-    if (!candidates)
-        return;
-    for (size_t i = 0; i < count; i++) {
-        ACTION_CANDIDATE *cand = &candidates[i];
-        cand->letter = '\0';
-        if (!cand->entry.action.enabled)
-            continue;
-        const char *label = cand->entry.action.label;
-        if (!label)
-            continue;
-        size_t len = strlen(label);
-        for (size_t j = cand->label_pos; j < len; j++) {
-            char cur_char = label[j];
-            if (respect_nav_keys && strchr(reserved_letters, cur_char))
-                continue;
-            cand->letter = cur_char;
-            cand->letter_pos = j;
-            break;
-        }
-    }
+static size_t helper_mode_top(const MODE_STACK *stack) {
+    return stack->modes[stack->depth - 1];
 }
 
-// keep only the candidates whose current letter == key, compacting the
-// array in place; advances each survivor's label_pos to just past the
-// letter that matched, ready for the next assign_letters call. Returns how
-// many survived. On 0 matches, candidates/*count are left untouched - there
-// is nothing to narrow, the caller decides what an unmatched key means.
-static size_t helper_action_candidates_filter_matching(ACTION_CANDIDATE *candidates,
-                                                        size_t *count, char key) {
-    if (!candidates || !count)
-        return 0;
-
-    size_t matched = 0;
-    for (size_t i = 0; i < *count; i++) {
-        if (candidates[i].letter != '\0' && candidates[i].letter == key)
-            matched++;
-    }
-    if (matched == 0)
-        return 0;
-
-    size_t insert_idx = 0;
-    for (size_t i = 0; i < *count; i++) {
-        if (candidates[i].letter == '\0' || candidates[i].letter != key)
-            continue;
-        ACTION_CANDIDATE survivor = candidates[i];
-        survivor.label_pos = survivor.letter_pos + 1;
-        candidates[insert_idx] = survivor;
-        insert_idx++;
-    }
-    *count = insert_idx;
-    return insert_idx;
+// mode's view opens over the top one, nothing when full
+static void helper_mode_push(MODE_STACK *stack, size_t mode) {
+    if (stack->depth < MODES_MAX)
+        stack->modes[stack->depth++] = mode;
 }
 
-// drop any candidate whose context vanished since it was gathered (a
-// structural change landed between drill rounds - unlikely in this
-// single-user cli, but cheap to guard against). Returns the surviving count.
-static size_t helper_action_candidates_revalidate(UI_LAYER *ui_layer,
-                                                   ACTION_CANDIDATE *candidates,
-                                                   size_t count) {
-    if (!candidates)
-        return 0;
-    size_t insert_idx = 0;
-    for (size_t i = 0; i < count; i++) {
-        if (!ui_layer_context_valid(ui_layer, candidates[i].entry.context))
-            continue;
-        if (insert_idx != i)
-            candidates[insert_idx] = candidates[i];
-        insert_idx++;
-    }
-    return insert_idx;
+// the main view at the bottom stays
+static void helper_mode_pop(MODE_STACK *stack) {
+    if (stack->depth > 1)
+        stack->depth--;
 }
 
-// is the context among the canditates
-// in other words does the context have any actions (will return true if has disabled actions)
-static bool helper_action_canditates_has_source(ACTION_CANDIDATE* canditates, size_t count, ContextId context){
-    if(!canditates || count == 0)
-        return false;
-
-    for(size_t i = 0; i < count; i ++){
-        ACTION_CANDIDATE cur_canditate = canditates[i];
-        if(cur_canditate.entry.context == context){
-            return true;
-        }
-    }
-
-    return false;
-}
-
-static void helper_string_print_underline(const char* string, char char_underline){
-    if(!string)return;
-
-    for(size_t i = 0; i < strlen(string); i++){
-        char cur_char = string[i];
-        if(cur_char == char_underline){
-            printf("\033[4m%c\033[24m", cur_char);
-        }
-        else{
-            printf("%c", cur_char);
-        }
-    }
-}
 
 // the list's name, then whatever narrows it: "Connect to (system, connected)"
 static void helper_list_title(const UI_NAV_LIST_ROWS *rows, const char *name,
@@ -281,6 +235,64 @@ static void helper_action_result_msg(DataActionResult result, const char *label,
 
 static const char *helper_action_label(const DataAction *action) {
     return action->label ? action->label : "action";
+}
+
+// each action gets the first free letter of its label, else any free letter.
+// Disabled actions keep theirs, so the other keys do not shift
+static void helper_action_list_assign_keys(ACTION_LIST *list) {
+    bool taken[26] = {false};
+    for (size_t i = 0; i < list->count; i++) {
+        char key = '\0';
+        const char *label = list->actions[i].action.label;
+        for (size_t j = 0; label && label[j] && !key; j++) {
+            int c = tolower((unsigned char)label[j]);
+            if (c >= 'a' && c <= 'z' && !taken[c - 'a'])
+                key = (char)c;
+        }
+        for (int c = 'a'; c <= 'z' && !key; c++) {
+            if (!taken[c - 'a'])
+                key = (char)c;
+        }
+        if (key)
+            taken[key - 'a'] = true;
+        list->keys[i] = key;
+    }
+}
+
+static void helper_action_list_fill(UI_LAYER *ui_layer, ContextId context,
+                                    ACTION_LIST *list) {
+    list->context = context;
+    list->count = ui_nav_actions_gather(ui_layer, context, list->actions,
+                                        UI_NAV_CONTEXT_ACTIONS_MAX);
+    helper_action_list_assign_keys(list);
+}
+
+// lists[0] for focus, lists[1] for the root and on down to path_end. Levels
+// deeper than the last digit get no list
+static void helper_action_lists_gather(UI_LAYER *ui_layer, ContextId focus,
+                                       ContextId path_end,
+                                       ACTION_LIST lists[ACTION_LISTS_COUNT]) {
+    for (size_t d = 0; d < ACTION_LISTS_COUNT; d++) {
+        lists[d].context = CONTEXT_ID_INVALID;
+        lists[d].count = 0;
+    }
+    helper_action_list_fill(ui_layer, focus, &lists[0]);
+
+    size_t depth = 0;
+    for (ContextId cx = path_end; ui_layer_context_valid(ui_layer, cx);
+         cx = ui_layer_context_parent_return(ui_layer, cx))
+        depth++;
+    ContextId cx = path_end;
+    for (size_t d = depth; d > 0; d--) {
+        if (d < ACTION_LISTS_COUNT)
+            helper_action_list_fill(ui_layer, cx, &lists[d]);
+        cx = ui_layer_context_parent_return(ui_layer, cx);
+    }
+}
+
+// the focus's list, even with no actions, and the others that have some
+static bool helper_action_view_can_show(const ACTION_VIEW *view, size_t list) {
+    return list == 0 || (list < ACTION_LISTS_COUNT && view->lists[list].count > 0);
 }
 
 // read the line typed for spec in cooked mode, without its newline. The whole
@@ -364,8 +376,8 @@ static void helper_action_do_adjust_value(UI_LAYER *ui_layer, const UI_NAV_ACTIO
     helper_action_result_msg(ui_nav_action_run_adjust(ui_layer, chosen, (int)steps, NULL),
                              label, msg, msg_cap);
 }
-// adjust value (of a parameter for example), directly. Not through action
-// drilling. msg stays as it was when context has no adjust action
+// adjust value (of a parameter for example) directly, without opening an
+// action list. msg stays as it was when context has no adjust action
 static void helper_action_do_adjust_value_direct(UI_LAYER *ui_layer, ContextId context,
                                                  int adjust_value, char *msg,
                                                  size_t msg_cap) {
@@ -376,18 +388,18 @@ static void helper_action_do_adjust_value_direct(UI_LAYER *ui_layer, ContextId c
                              helper_action_label(&adjust.action), msg, msg_cap);
 }
 
-// set value (of a parameter for example) using user intput
-static void helper_action_do_set_value(UI_LAYER *ui_layer, const UI_NAV_ACTION *chosen,
-                                       const DataArgSpec *spec, const char *label,
-                                       char *msg, size_t msg_cap) {
+// prompt for the action's number (a parameter's value for example), then run it
+static void helper_action_do_number(UI_LAYER *ui_layer, const UI_NAV_ACTION *chosen,
+                                    const DataArgSpec *spec, const char *label, char *msg,
+                                    size_t msg_cap) {
     double value;
     if (!helper_prompt_number(spec, label, false, &value, msg, msg_cap))
         return;
-    helper_action_result_msg(ui_nav_action_run_set_value(ui_layer, chosen, value, NULL),
+    helper_action_result_msg(ui_nav_action_run_number(ui_layer, chosen, value, NULL),
                              label, msg, msg_cap);
 }
 
-// single PATH (ADD_FILE_PATH) or STRING (SAVE) arg: cooked-mode text entry.
+// single PATH (ADD_FILE_PATH) or STRING (SAVE, RENAME) arg: cooked-mode text entry.
 static void helper_action_do_text(UI_LAYER *ui_layer, const UI_NAV_ACTION *chosen,
                                   const DataArgSpec *spec, const char *label, char *msg,
                                   size_t msg_cap) {
@@ -424,6 +436,10 @@ static bool helper_views_reconcile(const VIEWS_SYNC *sync) {
     return redraw;
 }
 
+static bool helper_notes_changed(UI_LAYER *ui_layer, const NOTES_VIEW *view) {
+    return view && view->active && ui_nav_note_session_changed(ui_layer, &view->tracker.notes);
+}
+
 // wait for a key, pulling fresh data meanwhile - woken by sync->wake_fd when
 // it is available, else by polling every INPUT_WAIT_TICK_MS.
 // Returns the key, EOF once stdin has ended, or INPUT_WAIT_REDRAW as soon as a
@@ -448,20 +464,24 @@ static int helper_input_wait(const VIEWS_SYNC *sync) {
         ui_layer_update_cycle(sync->ui_layer);
         if (helper_views_reconcile(sync))
             return INPUT_WAIT_REDRAW;
+        // a covered grid is not laid out, so it would stay changed
+        if (helper_mode_top(sync->modes) == UI_MODE_NOTES &&
+            helper_notes_changed(sync->ui_layer, sync->notes))
+            return INPUT_WAIT_REDRAW;
     }
 }
 
 // one frame of a list session: re-anchor, draw, read a key, act. The main loop
-// drives it, so the list resyncs between keypresses. h/ESC closes a category
-// first, then steps back from a connect's targets to its source list. Returns
-// false once the session is over, with its closing message in msg
-static bool helper_list_session_frame(UI_LAYER *ui_layer, UI_NAV_LIST_SESSION *session,
-                                      const VIEWS_SYNC *sync, char *msg,
-                                      size_t msg_cap) {
+// drives it, so the list resyncs between keypresses. h closes a category first,
+// then steps back from a connect's targets to its source list; ESC closes the
+// list. VIEW_CLOSE once the session is over, its closing message in msg
+static ViewNext helper_list_session_frame(UI_LAYER *ui_layer, UI_NAV_LIST_SESSION *session,
+                                          const VIEWS_SYNC *sync, char *msg,
+                                          size_t msg_cap) {
     const char *label = helper_action_label(&session->action.action);
     if (!ui_nav_list_session_sync(ui_layer, session)) {
         snprintf(msg, msg_cap, "%s: no longer available.", label);
-        return false;
+        return VIEW_CLOSE;
     }
 
     size_t which = ui_nav_list_session_shown_spec(session);
@@ -475,40 +495,40 @@ static bool helper_list_session_frame(UI_LAYER *ui_layer, UI_NAV_LIST_SESSION *s
     helper_list_title(&rows, path, title, sizeof(title));
     char header[256];
     snprintf(header, sizeof(header),
-             "%s (j/k move, l select, g group%s, h/ESC back)", title,
+             "%s (j/k move, l select, g group%s, h back, ESC close)", title,
              picking_targets ? ", c connected" : "");
     helper_list_render(&rows, header, msg, cur->idx);
 
     int input = helper_input_wait(sync);
     // the data changed - draw the list again, the message stays
     if (input == INPUT_WAIT_REDRAW)
-        return true;
+        return VIEW_STAY;
     // a result is shown for exactly one frame
     msg[0] = '\0';
     // stdin ended - close the session, the main loop reads EOF again and quits
     if (input == EOF)
-        return false;
+        return VIEW_CLOSE;
 
+    if (input == 'h' && ui_nav_list_session_back(session) != UI_NAV_LIST_BACK_OVER)
+        return VIEW_STAY;
     if (input == '\e' || input == 'h') {
-        if (ui_nav_list_session_back(session) != UI_NAV_LIST_BACK_OVER)
-            return true;
         snprintf(msg, msg_cap, "%s: cancelled.", label);
-        return false;
+        return VIEW_CLOSE;
     }
     if (input == 'j' || input == 'k') {
         ui_nav_list_cursor_step(&rows, cur, 1, input == 'j', true);
-        return true;
+        return VIEW_STAY;
     }
     if (input == 'g') {
         ui_nav_list_session_next_group(ui_layer, session);
-        return true;
+        return VIEW_STAY;
     }
     if (input == 'c') {
         ui_nav_list_session_toggle_linked(session);
-        return true;
+        return VIEW_STAY;
     }
     if (input != 'l')
-        return true;
+        return VIEW_STAY;
 
     DataActionResult result;
     switch (ui_nav_list_session_pick(ui_layer, session, cur->idx, &result, NULL)) {
@@ -523,16 +543,372 @@ static bool helper_list_session_frame(UI_LAYER *ui_layer, UI_NAV_LIST_SESSION *s
     case UI_NAV_LIST_PICK_TO_TARGETS:
         break;
     }
-    return true;
+    return VIEW_STAY;
+}
+
+// lines the notes frame prints around the grid's rows
+#define NOTES_OVERHEAD 17
+// a row's playhead mark and label: ">   1.1  "
+#define NOTES_LABEL_W 9
+// a lane's cell and the space after it: "C#4  100 +240*  "
+#define NOTES_CELL_W 16
+// semitones up from the octave's C, one key each
+static const char notes_piano[] = "q2w3er5t6y7ui9o0p";
+
+static UI_NAV_NOTE_LANE notes_drawn[NOTES_DRAWN_MAX];
+static UI_NAV_TRACKER_CELL notes_cells[NOTES_ROWS_MAX * NOTES_LANES_MAX];
+
+static void helper_term_size(unsigned *rows, unsigned *cols) {
+    struct winsize ws;
+    bool got = ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row && ws.ws_col;
+    *rows = got ? ws.ws_row : 24;
+    *cols = got ? ws.ws_col : 80;
+}
+
+// C4 is 60
+static void helper_note_name(uint16_t pitch, char *out, size_t cap) {
+    static const char *names[12] = {"C", "C#", "D", "D#", "E", "F",
+                                    "F#", "G", "G#", "A", "A#", "B"};
+    snprintf(out, cap, "%s%d", names[pitch % 12], pitch / 12 - 1);
+}
+
+static const char *helper_notes_state(uint32_t flags) {
+    if (flags & DATA_SEQ_STOPPING)
+        return "playing, stops next";
+    if ((flags & DATA_SEQ_PLAYING) && (flags & DATA_SEQ_QUEUED))
+        return "playing, starts over next";
+    if (flags & DATA_SEQ_PLAYING)
+        return "playing";
+    if (flags & DATA_SEQ_QUEUED)
+        return "queued";
+    return "stopped";
+}
+
+static const char *helper_notes_rec_state(uint32_t flags) {
+    if (flags & DATA_SEQ_REC_STOPPING)
+        return ", recording, ends next";
+    if (flags & DATA_SEQ_RECORDING)
+        return ", recording";
+    if (flags & DATA_SEQ_REC_QUEUED)
+        return ", records next";
+    return "";
+}
+
+static void helper_notes_length_text(uint32_t length, uint32_t step, char *out, size_t cap) {
+    if (length % step == 0)
+        snprintf(out, cap, "%u step%s", length / step, length == step ? "" : "s");
+    else
+        snprintf(out, cap, "%u ticks", length);
+}
+
+static void helper_notes_position(const UI_NAV_NOTE_FRAME *f, uint32_t tick, char *out,
+                                  size_t cap) {
+    UI_NAV_NOTE_POSITION at = ui_nav_note_position(f, tick);
+    snprintf(out, cap, "%u.%u.%u", at.bar, at.beat, at.step);
+}
+
+// open the grid on clip as it was left there. false when clip has no playhead
+static bool helper_notes_open(UI_LAYER *ui_layer, UI_STATE *state, NOTES_VIEW *view,
+                              ContextId clip) {
+    view->active = ui_nav_tracker_open(ui_layer, state, UI_PURPOSE_NOTES, &view->tracker, clip);
+    return view->active;
+}
+
+static void helper_notes_close(UI_LAYER *ui_layer, UI_STATE *state, NOTES_VIEW *view) {
+    view->active = false;
+    ui_nav_tracker_close(ui_layer, state, UI_PURPOSE_NOTES, &view->tracker);
+}
+
+// as many rows and lanes as the terminal fits. false when the clip is gone
+static bool helper_notes_layout(UI_LAYER *ui_layer, NOTES_VIEW *view) {
+    unsigned term_rows, term_cols;
+    helper_term_size(&term_rows, &term_cols);
+    uint32_t rows = term_rows >= NOTES_OVERHEAD + 4 ? term_rows - NOTES_OVERHEAD : 4;
+    if (rows > NOTES_ROWS_MAX)
+        rows = NOTES_ROWS_MAX;
+    uint32_t lanes = term_cols >= NOTES_LABEL_W + 2 * NOTES_CELL_W
+                         ? (term_cols - NOTES_LABEL_W) / NOTES_CELL_W
+                         : 1;
+    if (lanes > NOTES_LANES_MAX)
+        lanes = NOTES_LANES_MAX;
+    return ui_nav_tracker_layout(ui_layer, &view->tracker, rows, lanes, notes_cells,
+                                 notes_drawn, NOTES_DRAWN_MAX);
+}
+
+static void helper_notes_cell_text(const UI_NAV_TRACKER_CELL *cell, const UI_NAV_NOTE_WINDOW *w,
+                                   char *out, size_t cap) {
+    if (!cell->note) {
+        snprintf(out, cap, "  %c", cell->sounds ? '|' : '.');
+        return;
+    }
+    const DataSeqEvent *ev = &cell->note->note;
+    char name[8];
+    helper_note_name(ev->number, name, sizeof(name));
+    uint32_t offset = 0;
+    ui_nav_note_window_row(w, ev->start, NULL, &offset);
+    int len = snprintf(out, cap, "%-4s %3d", name, (int)ev->value);
+    if (offset && len >= 0 && (size_t)len < cap)
+        len += snprintf(out + len, cap - (size_t)len, " +%u", offset);
+    if (cell->more && len >= 0 && (size_t)len < cap)
+        snprintf(out + len, cap - (size_t)len, "*");
+}
+
+// "bar.beat" on a beat's first row, ".step" on the others
+static void helper_notes_row_label(const UI_NAV_NOTE_FRAME *f, uint32_t tick, char *out,
+                                   size_t cap) {
+    UI_NAV_NOTE_POSITION at = ui_nav_note_position(f, tick);
+    if (at.step == 1)
+        snprintf(out, cap, "%4u.%-2u", at.bar, at.beat);
+    else
+        snprintf(out, cap, "    .%-2u", at.step);
+}
+
+static void helper_notes_render(UI_LAYER *ui_layer, const NOTES_VIEW *view, const char *msg) {
+    const UI_NAV_TRACKER *tr = &view->tracker;
+    const UI_NAV_NOTE_SESSION *s = &tr->notes;
+    const UI_NAV_NOTE_FRAME *f = &s->frame;
+    const DataSeqPlayhead *ph = &f->playhead;
+    const UI_NAV_NOTE_WINDOW *w = &s->window;
+    const char *clip_name = ui_layer_context_name_return(ui_layer, s->clip);
+    const char *track_name = ui_layer_context_name_return(
+        ui_layer, ui_layer_context_parent_return(ui_layer, s->clip));
+    printf("----| Notes: %s / %s |----\n", track_name ? track_name : "?",
+           clip_name ? clip_name : "?");
+
+    uint32_t bars = ph->length / f->bar;
+    uint32_t steps = ui_nav_note_session_steps(s);
+    printf("%u/%u, %u bar%s, %u step%s a beat | %s%s", f->bar / f->beat,
+           4 * DATA_SEQ_PPQ / f->beat, bars, bars == 1 ? "" : "s", steps, steps == 1 ? "" : "s",
+           helper_notes_state(ph->flags), helper_notes_rec_state(ph->flags));
+    if (ph->flags & DATA_SEQ_PLAYING) {
+        char at[32];
+        helper_notes_position(f, ph->tick, at, sizeof(at));
+        printf(" %s", at);
+    }
+    if (s->follow)
+        printf(", follow");
+    if (f->past_end)
+        printf(" | %zu past the end", f->past_end);
+    char length[32];
+    helper_notes_length_text(s->length, f->step, length, sizeof(length));
+    printf("\nNew notes: octave %d, velocity %d, length %s", view->tracker.octave,
+           (int)s->velocity, length);
+    uint32_t jump = ui_nav_note_session_jump_steps(s);
+    printf("\n");
+    if (jump)
+        printf("jump %u step%s", jump, jump == 1 ? "" : "s");
+    else
+        printf("jump a bar");
+    printf("%s\n%*s", tr->enter_jumps ? ", after notes" : "", NOTES_LABEL_W, "");
+    for (uint32_t c = 0; c < tr->lanes; c++) {
+        char head[16];
+        snprintf(head, sizeof(head), "lane %u", tr->first_lane + c + 1);
+        printf("%-*s", NOTES_CELL_W, head);
+    }
+    printf("\n%s\n", w->first > 0 ? "    ..." : "");
+
+    for (uint32_t r = 0; r < f->rows; r++) {
+        uint32_t tick = w->first + r * f->step;
+        char label[16];
+        helper_notes_row_label(f, tick, label, sizeof(label));
+        bool bar_row = tick % f->bar == 0;
+        printf("%c%s%s%s ", f->play_row == tick / f->step ? '>' : ' ', bar_row ? "\e[1m" : "",
+               label, bar_row ? "\e[22m" : "");
+        for (uint32_t c = 0; c < tr->lanes; c++) {
+            char text[32];
+            helper_notes_cell_text(&notes_cells[r * tr->lanes + c], w, text, sizeof(text));
+            bool cursor = r == f->cursor_row && tr->first_lane + c == s->cursor.lane;
+            printf("%s%-*s%s ", cursor ? "\e[7m" : "", NOTES_CELL_W - 1, text,
+                   cursor ? "\e[27m" : "");
+        }
+        printf("\n");
+    }
+    bool to_end = w->first + (f->rows - 1) * f->step == f->last_row;
+    printf("%s\n", to_end ? "    -- end --" : "    ...");
+    if (tr->count > NOTES_DRAWN_MAX)
+        printf("(the first %d of %zu notes drawn)\n", NOTES_DRAWN_MAX, tr->count);
+
+    char at[32];
+    helper_notes_position(f, w->first + f->cursor_row * f->step, at, sizeof(at));
+    printf("\nCursor %s, lane %u: ", at, s->cursor.lane + 1);
+    if (!f->at.id) {
+        printf("empty\n");
+    } else {
+        const DataSeqEvent *ev = &f->at;
+        char name[8];
+        helper_note_name(ev->number, name, sizeof(name));
+        helper_notes_length_text(ev->length ? ev->length : 1, f->step, length,
+                                 sizeof(length));
+        printf("%s, velocity %d, length %s", name, (int)ev->value, length);
+        if (ev->start % f->step)
+            printf(", %u ticks after the row", ev->start % f->step);
+        printf("\n");
+    }
+    printf("\nq2w3er5t6y7u i9o0p note  hjkl move  J/K jump  g/G first/last  </> octave\n"
+           "[/] steps a beat  ;/' jump  -/+ velocity  ,/. length  x delete  f follow\n"
+           "SPACE launch / stop  \" jump after notes  Tab actions  m mark  ` marks  ESC back\n");
+    printf("\nMessages:\n");
+    if (msg[0])
+        printf("%s\n", msg);
+}
+
+static void helper_notes_launch_stop(UI_LAYER *ui_layer, const NOTES_VIEW *view, char *msg,
+                                     size_t cap) {
+    UI_NAV_ACTION action;
+    if (!ui_nav_clip_toggle_action(ui_layer, view->tracker.notes.clip, &action)) {
+        snprintf(msg, cap, "Launch / stop: not here.");
+        return;
+    }
+    helper_action_result_msg(ui_nav_action_run(ui_layer, &action, NULL),
+                             helper_action_label(&action.action), msg, cap);
+}
+
+// mark context, or unmark it when it is marked
+static void helper_mark_toggle(UI_LAYER *ui_layer, UI_STATE *state, ContextId context,
+                               char *msg, size_t cap) {
+    UI_NAV_CONTEXT_INFO info;
+    if (!ui_nav_context_info_get(ui_layer, context, &info))
+        return;
+    ContextId root = ui_layer_state_root_return(ui_layer);
+    UI_TARGET_LIST *marks = ui_layer_nav_target_list_begin(state, root, UI_PURPOSE_MARKS);
+    if (!marks) {
+        snprintf(msg, cap, "Mark: not available.");
+        return;
+    }
+    if (ui_layer_target_list_remove_id(marks, context) > 0) {
+        snprintf(msg, cap, "%s unmarked.", info.name);
+    } else {
+        UI_NAV_CONTEXT_INFO dropped = {.name = NULL};
+        if (ui_layer_nav_target_list_count(marks) >= ui_layer_nav_target_list_capacity(marks)) {
+            ui_nav_context_info_get(ui_layer, ui_layer_nav_target_list_get(marks, 0), &dropped);
+            ui_layer_nav_target_list_remove(marks, 0);
+        }
+        if (ui_layer_nav_target_list_add(marks, context) != UI_TARGET_LIST_ADD_SUCCESS)
+            snprintf(msg, cap, "Mark: not available.");
+        else if (dropped.name)
+            snprintf(msg, cap, "%s marked as %zu, %s dropped.", info.name,
+                     ui_layer_nav_target_list_count(marks), dropped.name);
+        else
+            snprintf(msg, cap, "%s marked as %zu.", info.name,
+                     ui_layer_nav_target_list_count(marks));
+    }
+    ui_layer_nav_target_list_end(state);
+}
+
+// act on one key of the grid
+static ViewNext helper_notes_key(UI_LAYER *ui_layer, UI_STATE *state, NOTES_VIEW *view,
+                                 int input, char *msg, size_t cap) {
+    UI_NAV_TRACKER *tr = &view->tracker;
+    UI_NAV_NOTE_SESSION *s = &tr->notes;
+    const char *piano = input > 0 && input < 128 ? strchr(notes_piano, input) : NULL;
+    if (piano) {
+        int pitch = (tr->octave + 1) * 12 + (int)(piano - notes_piano);
+        if (pitch > 127) {
+            snprintf(msg, cap, "Note: out of range, change the octave.");
+            return VIEW_STAY;
+        }
+        DataActionResult result = ui_nav_tracker_enter(ui_layer, tr, (uint16_t)pitch);
+        if (result != DATA_ACTION_OK)
+            helper_action_result_msg(result, "Note", msg, cap);
+        return VIEW_STAY;
+    }
+    DataActionResult result = DATA_ACTION_OK;
+    const char *what = "";
+    switch (input) {
+    case '\e':
+        return VIEW_CLOSE;
+    case '\t':
+        return VIEW_OPEN_ACTIONS;
+    case '`':
+        return VIEW_OPEN_MARKS;
+    case 'm':
+        helper_mark_toggle(ui_layer, state, s->clip, msg, cap);
+        return VIEW_STAY;
+    case 'h':
+    case 'l':
+        ui_nav_tracker_lane(tr, input == 'h' ? -1 : 1);
+        break;
+    case 'j':
+    case 'k':
+        ui_nav_note_session_move(s, input == 'j' ? 1 : -1, 0);
+        break;
+    case 'J':
+    case 'K':
+        ui_nav_note_session_move(s, 0, input == 'J' ? 1 : -1);
+        break;
+    case 'g':
+    case 'G':
+        ui_nav_note_session_go(s, input == 'g' ? 0 : INT64_MAX);
+        break;
+    case '<':
+    case '>':
+        ui_nav_tracker_octave(tr, input == '<' ? -1 : 1);
+        break;
+    case '[':
+    case ']':
+        ui_nav_note_session_zoom(s, input == '[' ? -1 : 1);
+        break;
+    case ';':
+    case '\'':
+        ui_nav_note_session_jump(s, input == ';' ? -1 : 1);
+        break;
+    case '"':
+        tr->enter_jumps = !tr->enter_jumps;
+        break;
+    case '-':
+    case '+':
+    case '=':
+        what = "Velocity";
+        result = ui_nav_note_session_velocity(ui_layer, s, input == '-' ? -1 : 1);
+        break;
+    case ',':
+    case '.':
+        what = "Length";
+        result = ui_nav_tracker_length(ui_layer, tr, input == '.');
+        break;
+    case 'x':
+    case '\b':
+    case 127:
+        what = "Delete";
+        result = ui_nav_note_session_delete(ui_layer, s);
+        break;
+    case ' ':
+        helper_notes_launch_stop(ui_layer, view, msg, cap);
+        break;
+    case 'f':
+        s->follow = !s->follow;
+        break;
+    }
+    if (result != DATA_ACTION_OK)
+        helper_action_result_msg(result, what, msg, cap);
+    return VIEW_STAY;
+}
+
+// one frame of the notes grid, as helper_list_session_frame. Closing, its
+// message is in msg
+static ViewNext helper_notes_frame(UI_LAYER *ui_layer, UI_STATE *state, NOTES_VIEW *view,
+                                   const VIEWS_SYNC *sync, char *msg, size_t msg_cap) {
+    if (!helper_notes_layout(ui_layer, view)) {
+        snprintf(msg, msg_cap, "Notes: the clip is gone.");
+        return VIEW_CLOSE;
+    }
+    helper_notes_render(ui_layer, view, msg);
+    int input = helper_input_wait(sync);
+    if (input == INPUT_WAIT_REDRAW)
+        return VIEW_STAY;
+    msg[0] = '\0';
+    if (input == EOF)
+        return VIEW_CLOSE;
+    return helper_notes_key(ui_layer, state, view, input, msg, msg_cap);
 }
 
 // dispatch to the function that knows how to collect that action's arguments.
 // Returns true when that is a list: the session is set up in *session and the
 // main loop drives it from then on. scope_from is where the user is - a list
 // opens narrowed to it when it can be
-static bool helper_action_resolve(UI_LAYER *ui_layer, const UI_NAV_ACTION *chosen,
-                                  ContextId scope_from, UI_NAV_LIST_SESSION *session,
-                                  char *msg, size_t msg_cap) {
+static bool helper_action_resolve(UI_LAYER *ui_layer, UI_STATE *state,
+                                  const UI_NAV_ACTION *chosen, ContextId scope_from,
+                                  UI_NAV_LIST_SESSION *session, char *msg, size_t msg_cap) {
     if (!msg || msg_cap == 0)
         return false;
     msg[0] = '\0';
@@ -553,8 +929,7 @@ static bool helper_action_resolve(UI_LAYER *ui_layer, const UI_NAV_ACTION *chose
                                       msg_cap);
         return false;
     case UI_NAV_INPUT_NUMBER:
-        helper_action_do_set_value(ui_layer, chosen, &specs[0], label, msg,
-                                   msg_cap);
+        helper_action_do_number(ui_layer, chosen, &specs[0], label, msg, msg_cap);
         return false;
     case UI_NAV_INPUT_TEXT:
         printf("\n-- %s --\n", label);
@@ -562,8 +937,8 @@ static bool helper_action_resolve(UI_LAYER *ui_layer, const UI_NAV_ACTION *chose
         return false;
     case UI_NAV_INPUT_LIST_CHOICE:
     case UI_NAV_INPUT_LIST_CONNECT:
-        ui_nav_list_session_start(session, chosen, input, specs);
-        ui_nav_list_session_narrow_to(ui_layer, session, scope_from);
+        ui_nav_list_session_start(ui_layer, state, UI_PURPOSE_LIST, session, chosen, input,
+                                  specs, scope_from);
         return true;
     case UI_NAV_INPUT_MISCONFIGURED:
         snprintf(msg, msg_cap, "%s: misconfigured.", label);
@@ -575,11 +950,254 @@ static bool helper_action_resolve(UI_LAYER *ui_layer, const UI_NAV_ACTION *chose
     return false;
 }
 
+// bytes of text that fit in cols columns, whole UTF-8 characters only
+static int helper_text_fit(const char *text, int cols) {
+    int bytes = 0;
+    for (int n = 0; text[bytes] && n < cols; n++) {
+        bytes++;
+        while (((unsigned char)text[bytes] & 0xC0) == 0x80)
+            bytes++;
+    }
+    return bytes;
+}
+
+// the shown list a row per action, its tooltip cut to the terminal's width,
+// then the lists a digit shows
+static void helper_action_view_render(UI_LAYER *ui_layer, const ACTION_VIEW *view,
+                                      const char *msg) {
+    const ACTION_LIST *list = &view->lists[view->shown];
+    UI_NAV_CONTEXT_INFO info;
+    if (ui_nav_context_info_get(ui_layer, list->context, &info))
+        printf("----| Actions: %s |----\n\n", info.name);
+    else
+        printf("----| Actions |----\n\n");
+    if (list->count == 0)
+        printf("(no actions)\n");
+
+    char names[UI_NAV_CONTEXT_ACTIONS_MAX][64];
+    int name_w = 0;
+    for (size_t i = 0; i < list->count; i++) {
+        const DataAction *action = &list->actions[i].action;
+        snprintf(names[i], sizeof(names[i]), "%s%s%s%s", helper_action_label(action),
+                 action->style == DATA_ACTION_STYLE_DANGEROUS ? " !" : "",
+                 action->active ? " (on)" : "", action->enabled ? "" : " (disabled)");
+        int len = (int)strlen(names[i]);
+        if (len > name_w)
+            name_w = len;
+    }
+    unsigned term_rows, term_cols;
+    helper_term_size(&term_rows, &term_cols);
+    // "  c  " before the name, two spaces after it, the last column left free
+    int tip_cols = (int)term_cols - name_w - 8;
+    for (size_t i = 0; i < list->count; i++) {
+        const DataAction *action = &list->actions[i].action;
+        const char *tip = action->tooltip ? action->tooltip : "";
+        printf("%s  %c  %-*s  %.*s%s\n", action->enabled ? "" : "\e[2m", list->keys[i], name_w,
+               names[i], tip_cols > 0 ? helper_text_fit(tip, tip_cols) : 0, tip,
+               action->enabled ? "" : "\e[22m");
+    }
+
+    printf("\n");
+    for (size_t d = 0; d < ACTION_LISTS_COUNT; d++) {
+        if (!helper_action_view_can_show(view, d) ||
+            !ui_nav_context_info_get(ui_layer, view->lists[d].context, &info))
+            continue;
+        bool shown = d == view->shown;
+        printf("%s%zu %s%s   ", shown ? "\e[7m" : "", d, info.name, shown ? "\e[27m" : "");
+    }
+    printf("\n\nPick an action with its letter, another list with 0-9, Tab or ESC back\n");
+    printf("\nMessages:\n");
+    if (msg[0])
+        printf("%s\n", msg);
+}
+
+// one frame of the action view, as helper_list_session_frame, over the lists
+// helper_view_focus gives for the view below it
+static ViewNext helper_action_view_frame(UI_LAYER *ui_layer, UI_STATE *state,
+                                         ACTION_VIEW *view, ContextId focus, ContextId path_end,
+                                         UI_NAV_LIST_SESSION *session, const VIEWS_SYNC *sync,
+                                         char *msg, size_t msg_cap) {
+    helper_action_lists_gather(ui_layer, focus, path_end, view->lists);
+    if (!helper_action_view_can_show(view, view->shown))
+        view->shown = 0;
+    helper_action_view_render(ui_layer, view, msg);
+
+    int input = helper_input_wait(sync);
+    if (input == INPUT_WAIT_REDRAW)
+        return VIEW_STAY;
+    msg[0] = '\0';
+    if (input == EOF || input == '\e' || input == '\t')
+        return VIEW_CLOSE;
+    if (input >= '0' && input <= '9') {
+        if (helper_action_view_can_show(view, (size_t)(input - '0')))
+            view->shown = (size_t)(input - '0');
+        return VIEW_STAY;
+    }
+    const ACTION_LIST *list = &view->lists[view->shown];
+    for (size_t i = 0; i < list->count; i++) {
+        if (list->keys[i] != input)
+            continue;
+        const UI_NAV_ACTION *chosen = &list->actions[i];
+        if (!chosen->action.enabled) {
+            snprintf(msg, msg_cap, "%s: disabled.", helper_action_label(&chosen->action));
+            return VIEW_STAY;
+        }
+        ContextId scope_from = ui_layer_context_valid(ui_layer, focus) ? focus : path_end;
+        return helper_action_resolve(ui_layer, state, chosen, scope_from, session, msg, msg_cap)
+                   ? VIEW_TO_LIST
+                   : VIEW_CLOSE;
+    }
+    return VIEW_STAY;
+}
+
+// context's parents below the root, outermost first: "Sequencer / Track_1"
+static void helper_context_path(UI_LAYER *ui_layer, ContextId context, char *out, size_t cap) {
+    ContextId root = ui_layer_state_root_return(ui_layer);
+    ContextId chain[16];
+    size_t n = 0;
+    for (ContextId p = ui_layer_context_parent_return(ui_layer, context);
+         n < 16 && p != root && ui_layer_context_valid(ui_layer, p);
+         p = ui_layer_context_parent_return(ui_layer, p))
+        chain[n++] = p;
+    out[0] = '\0';
+    size_t len = 0;
+    while (n-- > 0) {
+        UI_NAV_CONTEXT_INFO info;
+        if (!ui_nav_context_info_get(ui_layer, chain[n], &info))
+            continue;
+        int w = snprintf(out + len, cap - len, "%s%s", len ? " / " : "", info.name);
+        if (w < 0 || (size_t)w >= cap - len)
+            break;
+        len += (size_t)w;
+    }
+}
+
+// a row per mark, the one you are in highlighted, its path cut to the terminal's width
+static void helper_marks_view_render(UI_LAYER *ui_layer, const ContextId *marks, size_t count,
+                                     ContextId here, const char *msg) {
+    printf("----| Marks |----\n\n");
+    if (count == 0)
+        printf("(no marks)\n");
+
+    const char *names[MARKS_MAX];
+    int name_w = 0;
+    for (size_t i = 0; i < count; i++) {
+        UI_NAV_CONTEXT_INFO info;
+        names[i] = ui_nav_context_info_get(ui_layer, marks[i], &info) ? info.name : "?";
+        int len = (int)strlen(names[i]);
+        if (len > name_w)
+            name_w = len;
+    }
+    unsigned term_rows, term_cols;
+    helper_term_size(&term_rows, &term_cols);
+    // "n  " before the name, two spaces after it, the last column left free
+    int path_cols = (int)term_cols - name_w - 6;
+    for (size_t i = 0; i < count; i++) {
+        char path[256];
+        helper_context_path(ui_layer, marks[i], path, sizeof(path));
+        bool at = marks[i] == here;
+        printf("%s%zu  %-*s%s  %.*s\n", at ? "\e[7m" : "", i + 1, name_w, names[i],
+               at ? "\e[27m" : "", path_cols > 0 ? helper_text_fit(path, path_cols) : 0, path);
+    }
+    printf("\nJump to a mark with 1-9, m marks or unmarks where you are, ` or ESC back\n");
+    printf("\nMessages:\n");
+    if (msg[0])
+        printf("%s\n", msg);
+}
+
+// one frame of the marks view, as helper_list_session_frame. here is where the
+// view below it is
+static ViewNext helper_marks_view_frame(UI_LAYER *ui_layer, UI_STATE *state, ContextId here,
+                                        const VIEWS_SYNC *sync, char *msg, size_t msg_cap) {
+    ContextId root = ui_layer_state_root_return(ui_layer);
+    ContextId marks[MARKS_MAX];
+    size_t count = 0;
+    UI_TARGET_LIST *list = ui_layer_nav_target_list_begin(state, root, UI_PURPOSE_MARKS);
+    if (list) {
+        for (; count < MARKS_MAX && count < ui_layer_nav_target_list_count(list); count++)
+            marks[count] = ui_layer_nav_target_list_get(list, count);
+        ui_layer_nav_target_list_end(state);
+    }
+    helper_marks_view_render(ui_layer, marks, count, here, msg);
+
+    int input = helper_input_wait(sync);
+    if (input == INPUT_WAIT_REDRAW)
+        return VIEW_STAY;
+    msg[0] = '\0';
+    if (input == EOF || input == '\e' || input == '`')
+        return VIEW_CLOSE;
+    if (input == 'm')
+        helper_mark_toggle(ui_layer, state, here, msg, msg_cap);
+    else if (input >= '1' && input <= '9' && (size_t)(input - '1') < count &&
+             ui_nav_purpose_context_set(ui_layer, state, root, UI_PURPOSE_CURRENT,
+                                        marks[input - '1']))
+        return VIEW_TO_MAIN;
+    return VIEW_STAY;
+}
+
 static void helper_program_destroy(UI_LAYER* ui_layer, UI_STATE** states, size_t states_capacity){
     ui_layer_destroy(ui_layer, states, states_capacity);
 
     printf("\nCleaned everything, closing the up\n");
     disableRawMode();
+}
+
+// the lists the action view shows over a view: focus first, then root on
+// down to path_end. false for a view with none
+static bool helper_view_focus(UI_LAYER *ui_layer, size_t mode, UI_STATE *state,
+                              ContextId id_root, const NOTES_VIEW *notes, ContextId *focus,
+                              ContextId *path_end) {
+    switch (mode) {
+    case UI_MODE_STANDARD:
+        *path_end = ui_nav_purpose_context(state, id_root, UI_PURPOSE_CURRENT);
+        *focus = ui_nav_purpose_context(state, *path_end, UI_PURPOSE_HOVERED);
+        return true;
+    case UI_MODE_NOTES:
+        *focus = notes->tracker.notes.clip;
+        *path_end = ui_layer_context_parent_return(ui_layer, *focus);
+        return ui_layer_context_valid(ui_layer, *focus);
+    }
+    return false;
+}
+
+static void helper_view_close_top(UI_LAYER *ui_layer, UI_STATE *state, MODE_STACK *modes,
+                                  NOTES_VIEW *notes, UI_NAV_LIST_SESSION *session) {
+    if (helper_mode_top(modes) == UI_MODE_NOTES)
+        helper_notes_close(ui_layer, state, notes);
+    else if (helper_mode_top(modes) == UI_MODE_LIST)
+        ui_nav_list_session_end(ui_layer, state, UI_PURPOSE_LIST, session);
+    helper_mode_pop(modes);
+}
+
+// do what the top view's frame asked
+static void helper_view_next(UI_LAYER *ui_layer, UI_STATE *state, MODE_STACK *modes,
+                             ViewNext next, NOTES_VIEW *notes, UI_NAV_LIST_SESSION *session,
+                             ACTION_VIEW *actions) {
+    switch (next) {
+    case VIEW_STAY:
+        break;
+    case VIEW_CLOSE:
+        helper_view_close_top(ui_layer, state, modes, notes, session);
+        break;
+    case VIEW_TO_MAIN:
+        while (modes->depth > 1)
+            helper_view_close_top(ui_layer, state, modes, notes, session);
+        break;
+    case VIEW_OPEN_NOTES:
+        helper_mode_push(modes, UI_MODE_NOTES);
+        break;
+    case VIEW_OPEN_ACTIONS:
+        actions->shown = 0;
+        helper_mode_push(modes, UI_MODE_ACTION);
+        break;
+    case VIEW_TO_LIST:
+        helper_mode_pop(modes);
+        helper_mode_push(modes, UI_MODE_LIST);
+        break;
+    case VIEW_OPEN_MARKS:
+        helper_mode_push(modes, UI_MODE_MARKS);
+        break;
+    }
 }
 
 int main() {
@@ -624,20 +1242,20 @@ int main() {
         current_list, (UiStalePolicy){.mode = UI_STALE_TO_SOURCE});
     ui_layer_nav_target_list_add(current_list, id_root);
     ui_layer_nav_target_list_end(state_main);
+    ui_layer_state_entry_set(state_main, id_root, UI_PURPOSE_MARKS, MARKS_MAX);
 
-    // initial navigation mode
-    size_t ui_nav_mode = UI_MODE_STANDARD;
-    // action candidates for the current drill round. Only meaningful while
-    // ui_nav_mode == UI_MODE_ACTION; UI_MODE_STANDARD rebuilds this fresh
-    ACTION_CANDIDATE candidates[MAX_ACTION_CANDIDATES] = {0};
-    size_t candidate_count = 0;
+    MODE_STACK modes = {.modes = {UI_MODE_STANDARD}, .depth = 1};
+    ACTION_VIEW action_view = {0};
     // result of the last resolved action, shown once at the top of the frame
     char action_status_msg[128] = {0};
-    // the list being browsed while ui_nav_mode == UI_MODE_LIST
+    // the list browsed in UI_MODE_LIST
     UI_NAV_LIST_SESSION list_session = {0};
+    // the grid shown in UI_MODE_NOTES
+    NOTES_VIEW notes_view = {0};
     // what the input wait keeps up to date while no key is pressed
     const VIEWS_SYNC views_sync = {ui_layer, states_all, STATES_COUNT,
-                                   ui_layer_wake_fd(ui_layer, INPUT_WAIT_TICK_MS)};
+                                   ui_layer_wake_fd(ui_layer, INPUT_WAIT_TICK_MS),
+                                   &notes_view, &modes};
 
     while (1) {
         // erase the terminal
@@ -669,17 +1287,37 @@ int main() {
             (UiStalePolicy){.mode = UI_STALE_PREV_SIBLING});
 
         printf("\e[22m");
-        // a list session owns the whole frame; it runs after the update cycle
-        // above, so it always draws the list as it is now
-        if (ui_nav_mode == UI_MODE_LIST) {
-            if (!helper_list_session_frame(ui_layer, &list_session,
-                                           &views_sync, action_status_msg,
-                                           sizeof(action_status_msg)))
-                ui_nav_mode = UI_MODE_STANDARD;
+        // a view other than the main one owns the whole frame; it runs after
+        // the update cycle above, so it always draws the data as it is now
+        size_t mode = helper_mode_top(&modes);
+        if (mode != UI_MODE_STANDARD) {
+            ViewNext next = VIEW_CLOSE;
+            if (mode == UI_MODE_NOTES) {
+                next = helper_notes_frame(ui_layer, state_main, &notes_view, &views_sync,
+                                          action_status_msg, sizeof(action_status_msg));
+            } else if (mode == UI_MODE_LIST) {
+                next = helper_list_session_frame(ui_layer, &list_session, &views_sync,
+                                                 action_status_msg, sizeof(action_status_msg));
+            } else if (mode == UI_MODE_ACTION) {
+                ContextId focus, path_end;
+                if (helper_view_focus(ui_layer, modes.modes[modes.depth - 2], state_main,
+                                      id_root, &notes_view, &focus, &path_end))
+                    next = helper_action_view_frame(
+                        ui_layer, state_main, &action_view, focus, path_end, &list_session,
+                        &views_sync, action_status_msg, sizeof(action_status_msg));
+            } else if (mode == UI_MODE_MARKS) {
+                ContextId here = modes.modes[modes.depth - 2] == UI_MODE_NOTES
+                                     ? notes_view.tracker.notes.clip
+                                     : state_main_context_current;
+                next = helper_marks_view_frame(ui_layer, state_main, here, &views_sync,
+                                               action_status_msg, sizeof(action_status_msg));
+            }
+            helper_view_next(ui_layer, state_main, &modes, next, &notes_view, &list_session,
+                             &action_view);
             continue;
         }
-        if(ui_nav_mode == UI_MODE_ACTION)
-            printf("\e[2m");
+        ContextId state_current_context_hovered = ui_nav_purpose_context(
+            state_main, state_main_context_current, UI_PURPOSE_HOVERED);
 
         UI_NAV_CONTEXT_INFO state_main_current_info;
         if (ui_nav_context_info_get(ui_layer, state_main_context_current,
@@ -722,113 +1360,10 @@ int main() {
                 printf("-...-\n");
         }
 
-        // --------------------------------------------------
-        // Actions for the state_main
-
-        // action candidates: either keep drilling the previous round
-        // (revalidating first, in case something acted on disappeared
-        // between rounds) or, in standard mode, rebuild round 0 fresh
-        ContextId state_current_context_hovered = ui_nav_purpose_context(
-            state_main, state_main_context_current, UI_PURPOSE_HOVERED);
-        // collect the ContextIds that can have actions - from hovered up to root
-        ContextId action_sources[ACTION_SOURCES_COUNT] = {0};
-        size_t action_idx_counted = 0;
-        // find the ContextIds from the current context, travelling up until the root ContextId
-        ContextId action_cx_curr = state_main_context_current;
-        for(size_t action_idx = 0; action_idx < ACTION_SOURCES_COUNT; action_idx++){
-            // always add the hovered id
-            if(action_idx == 0){
-                action_sources[action_idx] = state_current_context_hovered;
-                action_idx_counted += 1;
-                continue;
-            }
-            action_sources[action_idx] = action_cx_curr;
-            action_idx_counted += 1;
-            ContextId action_cx_parent = ui_layer_context_parent_return(ui_layer, action_cx_curr);
-            if(!ui_layer_context_valid(ui_layer, action_cx_parent))
-                break;
-            action_cx_curr = action_cx_parent;
-        }
-        bool need_gather = true;
-        if (ui_nav_mode == UI_MODE_ACTION) {
-            candidate_count = helper_action_candidates_revalidate(
-                ui_layer, candidates, candidate_count);
-            if (candidate_count > 0)
-                need_gather = false;
-            else
-                ui_nav_mode = UI_MODE_STANDARD;
-        }
-        if (need_gather) {
-            UI_NAV_ACTION gathered[MAX_ACTION_CANDIDATES];
-            candidate_count = 0;
-            for (size_t i = 0; i < action_idx_counted; i++)
-                candidate_count += ui_nav_actions_gather(
-                    ui_layer, action_sources[i], gathered + candidate_count,
-                    MAX_ACTION_CANDIDATES - candidate_count);
-            for (size_t i = 0; i < candidate_count; i++)
-                candidates[i] = (ACTION_CANDIDATE){.entry = gathered[i]};
-            helper_action_candidates_assign_letters(candidates, candidate_count,
-                                                    true);
-        }
-        // show(print) possible actions for the current drill round
-        printf("\n-------------------------------------------------------------"
-               "---------------------------------------");
-
-        for (size_t s = 0; s < action_idx_counted; s++) {
-            ContextId src = action_sources[s];
-            UI_NAV_CONTEXT_INFO src_info;
-            if (!ui_nav_context_info_get(ui_layer, src, &src_info))
-                continue;
-            if (!helper_action_canditates_has_source(candidates, candidate_count,
-                                                    src))
-                continue;
-            printf("\n");
-            printf("%s: ", src_info.name);
-            for (size_t i = 0; i < candidate_count; i++) {
-                if (candidates[i].entry.context != src)
-                    continue;
-                if (ui_nav_mode == UI_MODE_ACTION)
-                    printf("\e[22m");
-                printf("-");
-                helper_string_print_underline(candidates[i].entry.action.label,
-                                              candidates[i].letter);
-                printf("-");
-                if (candidates[i].entry.action.active)
-                    printf(" (on)");
-                if (!candidates[i].entry.action.enabled)
-                    printf(" (disabled)");
-                printf(" ");
-                if (ui_nav_mode == UI_MODE_ACTION)
-                    printf("\e[2m");
-            }
-        }
-        printf("\n");
-        printf("-------------------------------------------------------------"
-               "---------------------------------------\n");
-
-        // show the state_root info
-        printf("\n");
-        UI_NAV_CONTEXT_INFO cx_root_info;
-        if(ui_nav_context_info_get(ui_layer, id_root, &cx_root_info)){
-            UI_NAV_CHILDREN chldr;
-            UI_WINDOWING_SOURCE src = ui_nav_children_source(ui_layer, id_root, &chldr);
-            for(size_t i = 0; i < cx_root_info.child_count; i++){
-                // don't show hidden children
-                if(!ui_windowing_is_shown(&src, i))
-                    continue;
-                ContextId root_child =
-                    ui_layer_context_child_at(ui_layer, id_root, i);
-                UI_NAV_CONTEXT_INFO cx_root_child_info;
-                if (ui_nav_context_info_get(ui_layer, root_child,
-                                            &cx_root_child_info)) {
-                    printf("| %lu_%s |", i, cx_root_child_info.name);
-                }
-            }
-            printf("\n");
-        }
-
         // system messages
-        printf("\nNavigate with h,j,k,l. Change param values with -/+\n");
+        printf("\nNavigate with h,j,k,l.\nChange param values with -/+.\n"
+               "Open actions with Tab. Edit a clip's notes with e\n"
+               "Mark where you are with m, see the marks with `\n");
         printf("\nMessages:\n");
         if (action_status_msg[0])
             printf("%s\n", action_status_msg);
@@ -843,72 +1378,69 @@ int main() {
         unsigned int exit = 0;
 
         if (input == '\e') {
-            // cancel any drill in progress, back to standard navigation
-            ui_nav_mode = UI_MODE_STANDARD;
-            candidate_count = 0;
             action_status_msg[0] = '\0';
         } else {
-            size_t matches = helper_action_candidates_filter_matching(
-                candidates, &candidate_count, (char)input);
-            if (matches == 1) {
-                ContextId scope_from =
-                    ui_layer_context_valid(ui_layer,
-                                           state_current_context_hovered)
-                        ? state_current_context_hovered
-                        : state_main_context_current;
-                bool listing = helper_action_resolve(
-                    ui_layer, &candidates[0].entry, scope_from, &list_session,
+            switch (input) {
+            case '\t':
+                helper_view_next(ui_layer, state_main, &modes, VIEW_OPEN_ACTIONS, &notes_view,
+                                 &list_session, &action_view);
+                break;
+            case '`':
+                helper_view_next(ui_layer, state_main, &modes, VIEW_OPEN_MARKS, &notes_view,
+                                 &list_session, &action_view);
+                break;
+            case 'm':
+                helper_mark_toggle(ui_layer, state_main, state_main_context_current,
+                                   action_status_msg, sizeof(action_status_msg));
+                break;
+            case '-':
+                helper_action_do_adjust_value_direct(
+                    ui_layer, state_current_context_hovered, -1,
                     action_status_msg, sizeof(action_status_msg));
-                candidate_count = 0;
-                ui_nav_mode = listing ? UI_MODE_LIST : UI_MODE_STANDARD;
-            } else if (matches > 1) {
-                ui_nav_mode = UI_MODE_ACTION;
-                helper_action_candidates_assign_letters(candidates,
-                                                        candidate_count, false);
-            } else if (ui_nav_mode == UI_MODE_STANDARD) {
-                // not an action letter this round - ordinary navigation.
-                // nothing matched, so candidates/candidate_count are
-                // untouched (still this frame's round-0 set).
-                switch (input) {
-                    // change the parameter value directly with - and +, without
-                    // action drilling
-                case '-':
-                    helper_action_do_adjust_value_direct(
-                        ui_layer, state_current_context_hovered, -1,
-                        action_status_msg, sizeof(action_status_msg));
-                    break;
-                case '+':
-                    helper_action_do_adjust_value_direct(
-                        ui_layer, state_current_context_hovered, 1,
-                        action_status_msg, sizeof(action_status_msg));
-                    break;
+                break;
+            case '+':
+                helper_action_do_adjust_value_direct(
+                    ui_layer, state_current_context_hovered, 1,
+                    action_status_msg, sizeof(action_status_msg));
+                break;
 
-                case 'j':
-                    state_main_hovered_idx = ui_nav_purpose_step(
-                        ui_layer, state_main, state_main_context_current,
-                        UI_PURPOSE_HOVERED, state_main_hovered_idx, 1, true, true);
-                    break;
-                case 'k':
-                    state_main_hovered_idx = ui_nav_purpose_step(
-                        ui_layer, state_main, state_main_context_current,
-                        UI_PURPOSE_HOVERED, state_main_hovered_idx, 1, false, true);
-                    break;
-                case 'l':
-                    ui_nav_context_enter(ui_layer, state_main, id_root,
-                                         UI_PURPOSE_CURRENT, UI_PURPOSE_HOVERED);
-                    break;
-                case 'h':
-                    ui_nav_context_exit(ui_layer, state_main, id_root,
-                                        UI_PURPOSE_CURRENT);
-                    break;
-                case 'q':
-                    exit = 1;
-                    break;
-                }
+            case 'j':
+                state_main_hovered_idx = ui_nav_purpose_step(
+                    ui_layer, state_main, state_main_context_current,
+                    UI_PURPOSE_HOVERED, state_main_hovered_idx, 1, true, true);
+                break;
+            case 'k':
+                state_main_hovered_idx = ui_nav_purpose_step(
+                    ui_layer, state_main, state_main_context_current,
+                    UI_PURPOSE_HOVERED, state_main_hovered_idx, 1, false, true);
+                break;
+            case 'l':
+                ui_nav_context_enter(ui_layer, state_main, id_root,
+                                     UI_PURPOSE_CURRENT, UI_PURPOSE_HOVERED);
+                break;
+            case 'h':
+                ui_nav_context_exit(ui_layer, state_main, id_root,
+                                    UI_PURPOSE_CURRENT);
+                break;
+            case 'e': {
+                // the hovered clip, else the one the cursor is in
+                ContextId clip = state_current_context_hovered;
+                DataSeqPlayhead playhead;
+                if (!ui_layer_context_playhead(ui_layer, clip, &playhead))
+                    clip = state_main_context_current;
+                if (helper_notes_open(ui_layer, state_main, &notes_view, clip)) {
+                    helper_view_next(ui_layer, state_main, &modes, VIEW_OPEN_NOTES, &notes_view,
+                                     &list_session, &action_view);
+                    action_status_msg[0] = '\0';
+                } else
+                    snprintf(action_status_msg, sizeof(action_status_msg),
+                             "Notes: hover a clip or go into one.");
+                break;
             }
-            // else: ui_nav_mode == UI_MODE_ACTION and the key matched
-            // nothing - navigation is disabled here, so it is simply
-            // ignored; candidates/letters stay exactly as they were.
+            case 'q':
+                exit = 1;
+                break;
+            }
         }
 
         if (exit == 1)

@@ -95,6 +95,11 @@ uint32_t ub_size(UB_EVENT* ub_ev){
     return ub_ev->items;
 }
 
+uint32_t ub_bytes(UB_EVENT* ub_ev){
+    if(!ub_ev)return 0;
+    return ub_ev->current_size;
+}
+
 void* ub_item_get(UB_EVENT* ub_ev, uint32_t idx){
     if(!ub_ev)return NULL;
     if(idx >= ub_ev->items)return NULL;

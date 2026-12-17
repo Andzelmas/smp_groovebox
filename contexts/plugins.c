@@ -46,7 +46,7 @@
 #define MAX(a, b) (((a) > (b)) ? (a) : (b))
 #endif
 // maximum instances of plugins
-#define MAX_INSTANCES 5
+#define MAX_INSTANCES 256
 // size of the single plugin display name buffer (PLUG_PLUG.name). Internal to
 // this module - the name leaves as a const char* so callers need no matching
 // define.
@@ -427,9 +427,11 @@ typedef struct _plug_info {
     PLUG_URIDS urids;
     // lilv world object
     LilvWorld *lv_world;
-    // array of plugins. there can be gaps (a plugin removed from the middle);
-    // plug_plugin_return() walks the occupied slots in order for the UI.
+    // array of plugins, with gaps where a plugin was removed
     struct _plug_plug plugins[MAX_INSTANCES];
+    // [main-thread] the loaded plugins' ids in load order
+    int order[MAX_INSTANCES];
+    unsigned int order_count;
     // did the plugins array change?
     bool plugins_dirty;
     // monotonic counter for PLUG_PLUG.uid, never reset
@@ -531,6 +533,18 @@ static int plug_gui_hide(PLUG_PLUG *plug);
 static void plug_gui_ports_update(PLUG_PLUG *plug, bool all);
 static void plug_gui_atoms_out(PLUG_PLUG *plug);
 
+// an id not in the order (a failed load) is left as is
+static void plug_order_take(PLUG_INFO *plug_data, int id) {
+    for (unsigned int i = 0; i < plug_data->order_count; i++) {
+        if (plug_data->order[i] != id)
+            continue;
+        plug_data->order_count--;
+        memmove(&plug_data->order[i], &plug_data->order[i + 1],
+                sizeof(int) * (plug_data->order_count - i));
+        return;
+    }
+}
+
 static int plug_remove_plug(PLUG_INFO *plug_data, int id) {
     if (!plug_data)
         return -1;
@@ -570,7 +584,7 @@ static int plug_remove_plug(PLUG_INFO *plug_data, int id) {
     }
 
     // clean the ports, the graph ones go with the node
-    graph_node_remove(plug_data->graph, cur_plug->node);
+    graph_node_remove(plug_data->graph, cur_plug->node, NULL);
     cur_plug->node = NULL;
     if (cur_plug->ports) {
         for (uint32_t i = 0; i < cur_plug->num_ports; i++)
@@ -635,6 +649,7 @@ static int plug_remove_plug(PLUG_INFO *plug_data, int id) {
     cur_plug->safe_restore = false;
     cur_plug->plug = NULL;
     cur_plug->plug_data = NULL;
+    plug_order_take(plug_data, id);
     plug_data->plugins_dirty = true;
 
     return 0;
@@ -965,6 +980,7 @@ PLUG_INFO *plug_init(uint32_t block_length, SAMPLE_T samplerate,
     // init the plugin instances to shell
     plug_data->plugins_dirty = false;
     plug_data->next_plug_uid = 0;
+    plug_data->order_count = 0;
     for (int i = 0; i < MAX_INSTANCES; i++) {
         PLUG_PLUG *plug = &(plug_data->plugins[i]);
         plug->is_processing = 0;
@@ -1074,8 +1090,8 @@ int plug_plugin_list_init(PLUG_INFO *plug_data) {
     // LilvPlugin, so loaded instances are not disturbed
     lilv_world_load_all(plug_data->lv_world);
     // a new bundle can hold presets for a loaded plugin
-    for (int i = 0; i < MAX_INSTANCES; i++)
-        plug_presets_clear(&plug_data->plugins[i]);
+    for (unsigned int i = 0; i < plug_data->order_count; i++)
+        plug_presets_clear(&plug_data->plugins[plug_data->order[i]]);
     const LilvPlugins *plugins =
         lilv_world_get_all_plugins(plug_data->lv_world);
     if (!plugins)
@@ -1455,9 +1471,11 @@ int plug_plugin_preset_save(void *plug, const char *name) {
     lilv_world_unload_bundle(world, bundle_uri);
     lilv_world_load_bundle(world, bundle_uri);
     lilv_node_free(bundle_uri);
-    for (int i = 0; i < MAX_INSTANCES; i++)
-        if (plug_data->plugins[i].plug == cur_plug->plug)
-            plug_presets_clear(&plug_data->plugins[i]);
+    for (unsigned int i = 0; i < plug_data->order_count; i++) {
+        PLUG_PLUG *other = &plug_data->plugins[plug_data->order[i]];
+        if (other->plug == cur_plug->plug)
+            plug_presets_clear(other);
+    }
     return 0;
 }
 
@@ -1537,15 +1555,6 @@ int plug_read_ui_to_rt_messages(PLUG_INFO *plug_data) {
     // process the control_data sys messages for [audio_thread] (stop plugin and
     // similar)
     context_sub_process_rt(plug_data->control_data);
-    // read the param messages for plugins
-    for (unsigned int i = 0; i < MAX_INSTANCES; i++) {
-        PLUG_PLUG *cur_plug = &(plug_data->plugins[i]);
-        if (cur_plug->is_processing == 0)
-            continue;
-        if (!cur_plug->plug_instance)
-            continue;
-        param_msgs_process(cur_plug->plug_params, 1);
-    }
     return 0;
 }
 int plug_read_rt_to_ui_messages(PLUG_INFO *plug_data) {
@@ -1554,10 +1563,8 @@ int plug_read_rt_to_ui_messages(PLUG_INFO *plug_data) {
     // process the control_data sys messages for [main_thread] (like send msg)
     context_sub_process_ui(plug_data->control_data);
     // read the param rt_to_ui messages and set the parameter values
-    for (unsigned int i = 0; i < MAX_INSTANCES; i++) {
-        PLUG_PLUG *cur_plug = &(plug_data->plugins[i]);
-        if (!cur_plug->plug_instance)
-            continue;
+    for (unsigned int i = 0; i < plug_data->order_count; i++) {
+        PLUG_PLUG *cur_plug = &(plug_data->plugins[plug_data->order[i]]);
         param_msgs_process(cur_plug->plug_params, 0);
         plug_gui_ports_update(cur_plug, false);
         plug_gui_atoms_out(cur_plug);
@@ -1599,12 +1606,12 @@ static void plug_set_display_name(PLUG_PLUG *plug) {
         return;
     LilvNode *name_node = lilv_plugin_get_name(plug->plug);
     const char *name = name_node ? lilv_node_as_string(name_node) : "";
+    const PLUG_INFO *plug_data = plug->plug_data;
     uint32_t used[MAX_INSTANCES];
     size_t used_count = 0;
-    for (unsigned int i = 0; i < MAX_INSTANCES; i++) {
-        const PLUG_PLUG *other = &plug->plug_data->plugins[i];
-        if (other != plug && other->plug_instance &&
-            strcmp(other->name + other->name_at, name) == 0)
+    for (unsigned int i = 0; i < plug_data->order_count; i++) {
+        const PLUG_PLUG *other = &plug_data->plugins[plug_data->order[i]];
+        if (other != plug && strcmp(other->name + other->name_at, name) == 0)
             used[used_count++] = other->name_num;
     }
     plug->name_num = str_numbered_name(plug->name, sizeof(plug->name), name,
@@ -2123,27 +2130,16 @@ uint32_t plug_load_and_activate(void *plugin_item) {
     graph_plan_update(plug_data->graph);
     // wait for the plugin to start processing
     context_sub_wait_for_start(plug_data->control_data, (void *)plug);
+    plug_data->order[plug_data->order_count++] = plug->id;
     plug_data->plugins_dirty = true;
 
     return plug->uid;
 }
 
 void *plug_plugin_return(PLUG_INFO *plug_data, unsigned int idx) {
-    if (!plug_data)
+    if (!plug_data || idx >= plug_data->order_count)
         return NULL;
-
-    // the plugins array can have gaps, walk the occupied slots in order and
-    // return the idx-th one; NULL once idx is past the last occupied slot
-    unsigned int found = 0;
-    for (unsigned int i = 0; i < MAX_INSTANCES; i++) {
-        PLUG_PLUG *cur_plug = &(plug_data->plugins[i]);
-        if (!cur_plug->plug_instance)
-            continue;
-        if (found == idx)
-            return (void *)cur_plug;
-        found++;
-    }
-    return NULL;
+    return (void *)&(plug_data->plugins[plug_data->order[idx]]);
 }
 
 const char *plug_plugin_name(void *plug) {
@@ -2858,19 +2854,17 @@ int plug_audio_config_set(PLUG_INFO *plug_data, SAMPLE_T sample_rate,
         return 0;
     // [audio-thread] reads block_length for a processing plugin, so every
     // plugin stops before it changes
-    for (int i = 0; i < MAX_INSTANCES; i++) {
-        PLUG_PLUG *plug = &(plug_data->plugins[i]);
-        if (plug->plug_instance)
-            context_sub_wait_for_stop(plug_data->control_data, (void *)plug);
+    for (unsigned int i = 0; i < plug_data->order_count; i++) {
+        PLUG_PLUG *plug = &(plug_data->plugins[plug_data->order[i]]);
+        context_sub_wait_for_stop(plug_data->control_data, (void *)plug);
     }
     plug_data->sample_rate = (float)sample_rate;
     plug_data->block_length = block_length;
-    // a plugin gets both only at instantiate
+    // a plugin gets both only at instantiate. From the end, so one removed
+    // here shifts only the ones already done
     int result = 0;
-    for (int i = 0; i < MAX_INSTANCES; i++) {
-        PLUG_PLUG *plug = &(plug_data->plugins[i]);
-        if (!plug->plug_instance)
-            continue;
+    for (unsigned int i = plug_data->order_count; i-- > 0;) {
+        PLUG_PLUG *plug = &(plug_data->plugins[plug_data->order[i]]);
         if (plug_reinstantiate(plug_data, plug) != 0) {
             context_sub_send_msg(plug_data->control_data, (void *)plug_data,
                                  is_audio_thread,
@@ -3154,6 +3148,8 @@ bool plug_plugin_process_rt(void *plug_ptr, NFRAMES_T nframes) {
     // do nothing if the plugin is stopped
     if (plug->is_processing == 0)
         return false;
+    // the param messages, also on a cycle skipped below
+    param_msgs_process(plug->plug_params, 1);
     if (!plug->plug)
         return false;
     if (!plug->ports)
@@ -3370,9 +3366,9 @@ bool plug_plugin_process_rt(void *plug_ptr, NFRAMES_T nframes) {
 void plug_clean_memory(PLUG_INFO *plug_data) {
     if (!plug_data)
         return;
-    for (int i = 0; i < MAX_INSTANCES; i++) {
-        plug_remove_plug(plug_data, i);
-    }
+    while (plug_data->order_count > 0)
+        plug_remove_plug(plug_data,
+                         plug_data->order[plug_data->order_count - 1]);
 
     if (plug_data->symap)
         symap_free(plug_data->symap);

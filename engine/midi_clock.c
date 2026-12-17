@@ -176,7 +176,7 @@ MIDI_CLOCK *midi_clock_init(GRAPH *graph, TRANSPORT *transport,
                                         PORT_FLOW_OUTPUT, MIDI_CLOCK_PORT_NAME);
     if (!clock->port) {
         // no plan can have the node yet, so it goes at once
-        graph_node_remove(graph, node);
+        graph_node_remove(graph, node, NULL);
         free(clock);
         return NULL;
     }

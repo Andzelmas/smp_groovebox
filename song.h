@@ -3,17 +3,19 @@
 #include "contexts/clap_plugins.h"
 #include "contexts/plugins.h"
 #include "contexts/sampler.h"
+#include "contexts/sequencer.h"
 #include "contexts/synth.h"
 #include "engine/graph.h"
 #include "engine/transport.h"
 #include <stdint.h>
 
 // The song file: the transport's, the synth's and the samples' param values,
-// the loaded plugins with their own state, the graph's edges and the exposed
-// ports' links to other programs. A song is a folder, <name>/<name>.json with
-// the plugin states in a states_<n> folder beside it. Only what is the same
-// every run is saved - a plugin URI or CLAP id, a param key, a sample path, a
-// port name - never a session uid. Every problem is logged. [main-thread]
+// the loaded plugins with their own state, the sequencer's tracks with their
+// clips and notes, the graph's edges and the exposed ports' links to other
+// programs. A song is a folder, <name>/<name>.json with the plugin states in a
+// states_<n> folder beside it. Only what is the same every run is saved - a
+// plugin URI or CLAP id, a param key, a sample path, a port name, a track's
+// place - never a session uid. Every problem is logged. [main-thread]
 
 typedef struct _song SONG;
 
@@ -32,16 +34,18 @@ typedef struct _song_modules {
     SMP_INFO *smp;
     PLUG_INFO *lv2;
     CLAP_PLUG_INFO *clap;
+    SEQUENCER *seq;
     // the owners of the nodes every run has: the exposed ports, the sampler
     // and the MIDI clock
     SONG_OWNER root;
     SONG_OWNER sampler;
     SONG_OWNER midi_clock;
     // the tags of the owners whose uid is their own: an oscillator's slot, a
-    // plugin's uid
+    // plugin's or a track's uid
     uint64_t synth_osc_tag;
     uint64_t lv2_tag;
     uint64_t clap_tag;
+    uint64_t seq_track_tag;
 } SONG_MODULES;
 
 typedef enum {
@@ -66,10 +70,11 @@ void song_clean(SONG *song);
 SONG_RESULT song_save(SONG *song, const char *path);
 // replace the song with the one at path, a song folder as song_save takes it
 // or its .json file. A file that is not a song changes nothing. Becomes the
-// current song
+// current song. Replacing waits, up to a second, for the audio thread to end
+// the old song's notes, also those leaving through the exposed MIDI outputs
 SONG_RESULT song_load(SONG *song, const char *path);
 // load the template, or without one (or one that is not a song) empty the
-// song: no plugins, samples or edges, the transport's and the synth's params
-// at their defaults and the MIDI clock wired to the exposed
-// AUDIO_BACKEND_MIDI_CLOCK_OUT. Leaves no current song
+// song: no plugins, samples, tracks or edges, the transport's and the synth's
+// params at their defaults and the MIDI clock wired to the exposed
+// AUDIO_BACKEND_MIDI_CLOCK_OUT. Leaves no current song. Waits as song_load
 void song_new(SONG *song);

@@ -10,6 +10,7 @@
 #define SAMPLER_NAME "Sampler"
 #define SYNTH_NAME "Synth"
 #define TRK_NAME "Trk"
+#define SEQUENCER_NAME "Sequencer"
 #define NAME_ADD_NEW "add_new"
 #define NAME_REMOVE "remove"
 #define NAME_REFRESH_LIST "refresh"

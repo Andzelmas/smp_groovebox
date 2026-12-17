@@ -558,7 +558,7 @@ int smp_clean_memory(SMP_INFO *smp_data){
     }
 
     //its ports go with it
-    graph_node_remove(smp_data->graph, smp_data->node);
+    graph_node_remove(smp_data->graph, smp_data->node, NULL);
     smp_data->node = NULL;
     if(smp_data->ports)
 	free(smp_data->ports);

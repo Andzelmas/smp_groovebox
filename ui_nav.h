@@ -79,8 +79,13 @@ bool ui_nav_shown_store(UI_LAYER *ui_layer, UI_STATE *state, ContextId source,
                         UiPurpose purpose, ContextId parent,
                         const UI_WINDOWING_SLICE *slice);
 
+// fill out with the memo (ui_layer_state_memo_set) when it is exactly size
+// bytes. false, out untouched, when it is not
+bool ui_nav_memo_recall(UI_STATE *state, ContextId context, UiPurpose purpose, uint64_t key,
+                        void *out, size_t size);
+
 // most actions ui_nav_actions_gather reads from one context
-#define UI_NAV_CONTEXT_ACTIONS_MAX 8
+#define UI_NAV_CONTEXT_ACTIONS_MAX 16
 
 // an action and the context it acts on
 typedef struct _ui_nav_action{
@@ -122,11 +127,11 @@ DataActionResult ui_nav_action_run(UI_LAYER *ui_layer, const UI_NAV_ACTION *acti
                                    ContextId *out_new);
 DataActionResult ui_nav_action_run_adjust(UI_LAYER *ui_layer, const UI_NAV_ACTION *action,
                                           int steps, ContextId *out_new);
-DataActionResult ui_nav_action_run_set_value(UI_LAYER *ui_layer,
-                                             const UI_NAV_ACTION *action, double value,
-                                             ContextId *out_new);
-// text is the name to save under for DATA_ACTION_SAVE, else a path. Borrowed
-// for the call only
+// value is a DATA_ACTION_SET_VALUE's value, else a notes action's amount
+DataActionResult ui_nav_action_run_number(UI_LAYER *ui_layer, const UI_NAV_ACTION *action,
+                                          double value, ContextId *out_new);
+// text is the name to save under for DATA_ACTION_SAVE, the new name for
+// DATA_ACTION_RENAME, else a path. Borrowed for the call only
 DataActionResult ui_nav_action_run_text(UI_LAYER *ui_layer, const UI_NAV_ACTION *action,
                                         const char *text, ContextId *out_new);
 
@@ -240,16 +245,22 @@ typedef struct _ui_nav_list_session{
     UI_NAV_LIST_FILTER filters[UI_NAV_LIST_SESSION_SPECS]; // for every level
     UI_NAV_LIST_LEVEL levels[UI_NAV_LIST_SESSION_SPECS][UI_NAV_LIST_DEPTH_MAX];
     size_t depth[UI_NAV_LIST_SESSION_SPECS]; // opened levels per spec
+    uint64_t narrowed; // the group start narrowed specs[0]'s list to
 } UI_NAV_LIST_SESSION;
 
 // start a session for action, with the input and specs ui_nav_action_input
-// gave it. false, session untouched, when input is not a list
-bool ui_nav_list_session_start(UI_NAV_LIST_SESSION *session, const UI_NAV_ACTION *action,
-                               UiNavInput input, const DataArgSpec *specs);
+// gave it, specs[0]'s list narrowed to the group of from (as
+// ui_nav_list_group_of_context). When ui_nav_list_session_end kept the same
+// action's lists in state under purpose, narrowed to the same group, their
+// cursors, opened categories and filters come back; a connect picks its
+// source again. false, session untouched, when input is not a list
+bool ui_nav_list_session_start(UI_LAYER *ui_layer, UI_STATE *state, UiPurpose purpose,
+                               UI_NAV_LIST_SESSION *session, const UI_NAV_ACTION *action,
+                               UiNavInput input, const DataArgSpec *specs, ContextId from);
 
-// narrow specs[0]'s list to the group of context, as ui_nav_list_group_of_context
-void ui_nav_list_session_narrow_to(UI_LAYER *ui_layer, UI_NAV_LIST_SESSION *session,
-                                   ContextId context);
+// keep session's lists for its action, see start
+void ui_nav_list_session_end(UI_LAYER *ui_layer, UI_STATE *state, UiPurpose purpose,
+                             const UI_NAV_LIST_SESSION *session);
 
 // the branch spec_idx's list shows, 0 = its top level
 uint64_t ui_nav_list_session_branch(const UI_NAV_LIST_SESSION *session, size_t spec_idx);
@@ -309,3 +320,281 @@ bool ui_nav_list_session_next_group(UI_LAYER *ui_layer, UI_NAV_LIST_SESSION *ses
 // show only the targets linked to the picked source, or all of them again.
 // false unless a connect is picking targets
 bool ui_nav_list_session_toggle_linked(UI_NAV_LIST_SESSION *session);
+
+// A clip's notes through ui_layer_context_seq_query / _seq_edit / _playhead
+// (data_seq.h), NOTE events only. Nothing here keeps a note: they are read
+// again on each call, and a note is followed by its id.
+
+// notes a page holds: twice the most that overlap a tick (one per pitch), so
+// at least half are new
+#define UI_NAV_NOTE_PAGE 256
+
+// walks a clip's notes overlapping a tick range in order, reading them a page
+// of queries at a time. Fields are private
+typedef struct _ui_nav_note_iter{
+    UI_LAYER *ui_layer;
+    ContextId clip;
+    uint32_t to;
+    uint32_t page_from;
+    uint32_t span;
+    uint32_t last_start;
+    uint32_t last_id;
+    size_t count;
+    size_t at;
+    DataSeqEvent page[UI_NAV_NOTE_PAGE];
+} UI_NAV_NOTE_ITER;
+
+// the notes overlapping [from, to), as one query would give them
+void ui_nav_note_iter_init(UI_NAV_NOTE_ITER *it, UI_LAYER *ui_layer, ContextId clip,
+                           uint32_t from, uint32_t to);
+// the next note, NULL past the last. Valid until the next call
+const DataSeqEvent *ui_nav_note_iter_next(UI_NAV_NOTE_ITER *it);
+
+// what a note view shows: rows of step ticks from first, pitches low to high
+typedef struct _ui_nav_note_window{
+    uint32_t first;
+    uint32_t step; // 0 counts as 1
+    uint32_t rows;
+    uint16_t low;
+    uint16_t high;
+} UI_NAV_NOTE_WINDOW;
+
+// one past the last tick the rows cover, at most UINT32_MAX
+uint32_t ui_nav_note_window_end(const UI_NAV_NOTE_WINDOW *window);
+
+// the row holding tick, and how far into the row it is. false when no row
+// holds it. Either out may be NULL
+bool ui_nav_note_window_row(const UI_NAV_NOTE_WINDOW *window, uint32_t tick,
+                            uint32_t *out_row, uint32_t *out_offset);
+
+// scroll by whole rows and pitches as little as it takes to show tick and
+// pitch, first onto a multiple of step
+void ui_nav_note_window_show(UI_NAV_NOTE_WINDOW *window, uint32_t tick, uint16_t pitch);
+
+// the clip's notes the window shows, in order: how many, up to cap written
+size_t ui_nav_note_window_notes(UI_LAYER *ui_layer, ContextId clip,
+                                const UI_NAV_NOTE_WINDOW *window, DataSeqEvent *out,
+                                size_t cap);
+
+// a note and the lane it is shown in
+typedef struct _ui_nav_note_lane{
+    DataSeqEvent note;
+    uint16_t lane;
+} UI_NAV_NOTE_LANE;
+
+// the window's notes as ui_nav_note_window_notes, with their lanes. From the
+// clip's first note on, each takes its own lane (DataSeqEvent.lane) when no
+// earlier note sounds there at its start, else the lowest such lane. So
+// scrolling never moves a lane, only an edit does
+size_t ui_nav_note_lanes(UI_LAYER *ui_layer, ContextId clip, const UI_NAV_NOTE_WINDOW *window,
+                         UI_NAV_NOTE_LANE *out, size_t cap);
+
+// a note view's cursor: the row holding tick, in a lane or at a pitch as the
+// view lays notes out, and the note on it
+typedef struct _ui_nav_note_cursor{
+    uint32_t tick;
+    uint16_t pitch;
+    uint16_t lane;
+    uint32_t id; // 0 when on no note
+} UI_NAV_NOTE_CURSOR;
+
+// put the cursor back on its note, wherever an edit moved it: tick, pitch and
+// lane become the note's start, pitch and lane as ui_nav_note_lanes shows it.
+// A note that is gone leaves the cursor where it was, on no note. false when
+// it is on no note
+bool ui_nav_note_cursor_follow(UI_LAYER *ui_layer, ContextId clip, UI_NAV_NOTE_CURSOR *cursor);
+
+// how a selection of notes changes
+typedef struct _ui_nav_note_shift{
+    int64_t ticks;  // added to the starts
+    int64_t length; // to the lengths
+    int32_t pitch;
+    int32_t lane;
+    int32_t velocity;
+} UI_NAV_NOTE_SHIFT;
+
+// change the clip's notes whose ids are in ids as one batch, all or none. Each
+// part of shift is limited so that every note stays in range and the
+// selection keeps its shape: starts in the clip, lengths at least 1, pitches
+// 0-127, lanes below DATA_SEQ_LANES, velocities 1-127. shift gets what was
+// applied, all 0 unless the result is OK. A moved note replaces the note
+// outside the selection at its new start and pitch. Skipped: an id the clip
+// does not have, a note starting at or past the clip's end (kept, not
+// played). edits is scratch room for 2 * count
+DataActionResult ui_nav_notes_shift(UI_LAYER *ui_layer, ContextId clip, const uint32_t *ids,
+                                    size_t count, UI_NAV_NOTE_SHIFT *shift, DataSeqEdit *edits);
+
+// A lane as a tracker column: one note at a time, as ui_nav_note_lanes lays
+// the notes out.
+
+// where the first note in lane starting after tick starts. UINT32_MAX when
+// none does
+uint32_t ui_nav_note_lane_next(UI_LAYER *ui_layer, ContextId clip, uint16_t lane,
+                               uint32_t tick);
+
+// insert note into its lane: the note sounding there at its start ends there,
+// one starting there goes, and note ends by the lane's next one. The other
+// notes at its start keep the lanes they are shown in. One batch, all or none;
+// note gets the new id and the length it was given. ERR_INVALID for a lane
+// past the last or a start at or past the clip's end
+DataActionResult ui_nav_note_lane_insert(UI_LAYER *ui_layer, ContextId clip,
+                                         DataSeqEvent *note);
+
+// the action that starts or stops clip: its track's DATA_ACTION_STOP while
+// the clip plays or is queued and is not stopping, else the clip's
+// DATA_ACTION_LAUNCH. false when that one is not there
+bool ui_nav_clip_toggle_action(UI_LAYER *ui_layer, ContextId clip, UI_NAV_ACTION *out);
+
+// A note session: what every view of one clip's notes as rows of steps
+// shares - the window, a cursor, the play state, the new notes' settings.
+// A view's own part (UI_NAV_TRACKER) lays out its columns on top and picks
+// the note under the cursor, and its open / close keep it per clip. A UI maps
+// its input to the calls below and draws what a layout gives.
+
+// what the last layout found
+typedef struct _ui_nav_note_frame{
+    DataSeqPlayhead playhead;
+    uint32_t beat;       // ticks, the clip's meter or a default
+    uint32_t bar;
+    uint32_t step;       // ticks a row spans
+    uint32_t last_row;   // the first tick of the clip's last row
+    uint32_t rows;       // shown from window.first, none past the clip's end
+    uint32_t cursor_row; // among those
+    uint32_t play_row;   // the playhead's, counted from the clip's start.
+                         // UINT32_MAX while not playing
+    size_t past_end;     // notes starting at or past the clip's end, not played
+    DataSeqEvent at;     // the note under the cursor, id 0 for none
+} UI_NAV_NOTE_FRAME;
+
+typedef struct _ui_nav_note_session{
+    ContextId clip;
+    UI_NAV_NOTE_WINDOW window;
+    UI_NAV_NOTE_CURSOR cursor;
+    uint32_t zoom; // see ui_nav_note_session_steps
+    uint32_t jump; // see ui_nav_note_session_jump_steps
+    bool follow;   // the cursor moves with the playhead
+    // what a new note gets: the last note entered or edited's
+    int32_t velocity;
+    uint32_t length;
+    UI_NAV_NOTE_FRAME frame;
+} UI_NAV_NOTE_SESSION;
+
+// on clip, at 4 steps a beat, a jump of a bar, velocity 100, a step long.
+// false when clip has no playhead
+bool ui_nav_note_session_open(UI_LAYER *ui_layer, UI_NAV_NOTE_SESSION *session,
+                              ContextId clip);
+
+// read the playhead and lay out up to rows rows: while following and playing
+// the cursor goes to the playhead, else it stays on its note; it stays in the
+// clip. The window shows the cursor's row and no row past the clip's end
+// while earlier ones are hidden. frame.at is the view's to set. false when
+// the clip is gone
+bool ui_nav_note_session_layout(UI_LAYER *ui_layer, UI_NAV_NOTE_SESSION *session,
+                                uint32_t rows);
+
+// the play state, the clip's length or meter, or the playhead's row is not
+// what the last layout found
+bool ui_nav_note_session_changed(UI_LAYER *ui_layer, const UI_NAV_NOTE_SESSION *session);
+
+// steps a beat at the session's zoom: 1, 2, 3, 4, 6, 8, 12 or 16
+uint32_t ui_nav_note_session_steps(const UI_NAV_NOTE_SESSION *session);
+
+// by places along those. false when it did not change
+bool ui_nav_note_session_zoom(UI_NAV_NOTE_SESSION *session, int by);
+
+// steps a jump spans: 1, 2, 3, 4, 6, 8, 12 or 16, 0 for a bar
+uint32_t ui_nav_note_session_jump_steps(const UI_NAV_NOTE_SESSION *session);
+
+// by places along those. false when it did not change
+bool ui_nav_note_session_jump(UI_NAV_NOTE_SESSION *session, int by);
+
+// The moves and edits below work on what the last layout found. A move puts
+// the cursor on no note until the next layout.
+
+// the cursor to the row holding tick, kept in the clip; following stops
+void ui_nav_note_session_go(UI_NAV_NOTE_SESSION *session, int64_t tick);
+
+// the cursor rows and jumps on from its row (back when negative), as go
+void ui_nav_note_session_move(UI_NAV_NOTE_SESSION *session, int64_t rows, int64_t jumps);
+
+// the note under the cursor's velocity by by, or the new notes' when on
+// none; 1-127
+DataActionResult ui_nav_note_session_velocity(UI_LAYER *ui_layer,
+                                              UI_NAV_NOTE_SESSION *session, int32_t by);
+
+// the note under the cursor a step longer or shorter, onto whole steps and
+// never below one; a longer one ends by until at most (UINT32_MAX: no
+// limit). The new notes' length when on none
+DataActionResult ui_nav_note_session_length(UI_LAYER *ui_layer, UI_NAV_NOTE_SESSION *session,
+                                            bool longer, uint32_t until);
+
+// remove the note under the cursor. OK on none
+DataActionResult ui_nav_note_session_delete(UI_LAYER *ui_layer, UI_NAV_NOTE_SESSION *session);
+
+// a tick's bar, beat and step in the frame's meter and step, each from 1
+typedef struct _ui_nav_note_position{
+    uint32_t bar;
+    uint32_t beat;
+    uint32_t step;
+} UI_NAV_NOTE_POSITION;
+
+UI_NAV_NOTE_POSITION ui_nav_note_position(const UI_NAV_NOTE_FRAME *frame, uint32_t tick);
+
+// A tracker: a note session whose columns are lanes as ui_nav_note_lanes lays
+// them out, one note at a time in each.
+
+typedef struct _ui_nav_tracker_cell{
+    const UI_NAV_NOTE_LANE *note; // the first note starting in it, NULL for none
+    bool more;                    // more notes start in it
+    bool sounds;                  // a note from an earlier row sounds on in it
+} UI_NAV_TRACKER_CELL;
+
+typedef struct _ui_nav_tracker{
+    UI_NAV_NOTE_SESSION notes;
+    uint16_t first_lane; // in the first column
+    uint32_t lanes;      // columns the last layout made
+    size_t count;        // notes the window showed, laid out up to the cap
+    int octave;          // of note keys: its C is pitch (octave + 1) * 12, -1..9
+    bool enter_jumps;    // enter moves the cursor a jump, not a row
+} UI_NAV_TRACKER;
+
+// open tracker on clip after closing the clip it holds. The tracker kept for
+// clip comes back, else a new one: ui_nav_note_session_open, the first lane,
+// octave 4. (clip, purpose) becomes an entry of state, so reconcile reports
+// clip's changes. false, tracker untouched, when clip has no playhead; false,
+// tracker closed, when out of memory
+bool ui_nav_tracker_open(UI_LAYER *ui_layer, UI_STATE *state, UiPurpose purpose,
+                         UI_NAV_TRACKER *tracker, ContextId clip);
+
+// keep tracker as clip's memo under (purpose, 0), drop the entry and zero it.
+// A zeroed tracker holds no clip, closing it does nothing
+void ui_nav_tracker_close(UI_LAYER *ui_layer, UI_STATE *state, UiPurpose purpose,
+                          UI_NAV_TRACKER *tracker);
+
+// lay the session out in up to rows rows and lanes columns, scrolled to the
+// cursor's lane: cells[row * lanes + column] for the frame's rows, pointing
+// into notes, which gets up to cap of the window's notes (the rest are left
+// out). frame.at is the cursor's note when it starts in the cursor's cell,
+// else the first note starting there. false when the clip is gone or rows or
+// lanes is 0
+bool ui_nav_tracker_layout(UI_LAYER *ui_layer, UI_NAV_TRACKER *tracker, uint32_t rows,
+                           uint32_t lanes, UI_NAV_TRACKER_CELL *cells, UI_NAV_NOTE_LANE *notes,
+                           size_t cap);
+
+// the cursor by lanes to the right (left when negative), as go
+void ui_nav_tracker_lane(UI_NAV_TRACKER *tracker, int by);
+
+// octave up by octaves (down when negative), kept in -1..9. false when it did
+// not change
+bool ui_nav_tracker_octave(UI_NAV_TRACKER *tracker, int by);
+
+// a note key: the note under the cursor takes pitch, else a new note with the
+// session's velocity and length goes in at the cursor's row and lane
+// (ui_nav_note_lane_insert). Then a row down (a jump with enter_jumps), unless
+// following. ERR_INVALID for a pitch past 127
+DataActionResult ui_nav_tracker_enter(UI_LAYER *ui_layer, UI_NAV_TRACKER *tracker,
+                                      uint16_t pitch);
+
+// ui_nav_note_session_length, a longer note ending by the next one in its lane
+DataActionResult ui_nav_tracker_length(UI_LAYER *ui_layer, UI_NAV_TRACKER *tracker,
+                                       bool longer);

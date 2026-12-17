@@ -8,6 +8,11 @@
 // The app's own routing: nodes, their ports and the edges between them. The
 // edges never form a loop between nodes. Knows no backend. Every function here
 // is [main-thread], except the *_rt ones.
+// A MIDI edge that goes - disconnected, its source port or node removed -
+// leaves no note or sustain pedal on at an input that stays: from the next
+// plan's first cycle the input gets note-offs and CC64 0 for what arrived
+// through the edge and was not ended. A note another source of the input
+// plays too ends with them.
 
 typedef struct _graph GRAPH;
 typedef struct _graph_node GRAPH_NODE;
@@ -15,6 +20,8 @@ typedef struct _graph_port GRAPH_PORT;
 
 // true = wrote its outputs this cycle, false = the plan zeroes / empties them
 typedef bool (*GRAPH_PROCESS_FN)(void *user_data, NFRAMES_T nframes);
+// gets a removed node's user_data, see graph_node_remove
+typedef void (*GRAPH_RELEASE_FN)(void *user_data);
 
 // what a node is to the graph. CAPTURE and PLAYBACK are the backend's
 // endpoints: a capture node's outputs bring audio / MIDI in from outside the
@@ -82,8 +89,11 @@ GRAPH_NODE *graph_node_add(GRAPH *graph, uint64_t owner_tag,
                            uint64_t owner_uid, GraphNodeKind kind,
                            GRAPH_PROCESS_FN process, void *user_data);
 // its ports and their edges go with it. The plan running may call process
-// until a newer one is acked - stop the owner first, keep user_data valid
-void graph_node_remove(GRAPH *graph, GRAPH_NODE *node);
+// until a newer one is acked: release gets user_data on [main-thread] once
+// none does, in graph_plan_update or graph_free. Without a release, stop the
+// owner first and keep user_data valid
+void graph_node_remove(GRAPH *graph, GRAPH_NODE *node,
+                       GRAPH_RELEASE_FN release);
 // the node's processing latency, 0 for a new node. A change bumps the
 // generation
 void graph_node_latency_set(GRAPH *graph, GRAPH_NODE *node, uint32_t frames);
@@ -145,6 +155,9 @@ int graph_disconnect_keys(GRAPH *graph, uint64_t key_a, uint64_t key_b);
 // them. Call regularly. -1 when the build failed - the old plan stays, the
 // next call retries
 int graph_plan_update(GRAPH *graph);
+// whether a cycle has run the newest plan through, and the MIDI edges dropped
+// up to it have ended their notes. True without a plan
+bool graph_plan_ran(const GRAPH *graph);
 
 // as of the newest plan: the node latencies and the edges' compensation delays
 // summed along each path from `from`, a capture node's output, to `to`, a
@@ -180,8 +193,9 @@ void graph_delay_clamps_take(GRAPH *graph, GRAPH_CLAMPS_FN fn, void *arg);
 // [audio-thread] inside its node's process: the port's buffer this cycle,
 // NULL for the other type. An input's is read-only: silence / empty without
 // sources, the source's own with one undelayed, else their sum - a source
-// through its edge's compensation delay. A MIDI output is cleared for nframes
-// before the node runs
+// through its edge's compensation delay. A MIDI input's messages for a removed
+// edge come first, at frame 0, in the room its sources leave - the rest in the
+// next cycles. A MIDI output is cleared for nframes before the node runs
 SAMPLE_T *graph_port_audio_rt(const GRAPH_PORT *port);
 MIDI_BUF *graph_port_midi_rt(const GRAPH_PORT *port);
 // [audio-thread] inside its node's process, as of the plan running: an input's

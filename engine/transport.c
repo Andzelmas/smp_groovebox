@@ -12,6 +12,8 @@
 // beats a followed beat may differ from where the music so far puts it before
 // it is a jump - tick rounding and a tempo change inside a cycle stay below
 #define TRANSPORT_FOLLOW_SLACK 0.0625
+// frames past a whole frame that still count as on it
+#define TRANSPORT_FRAME_SLACK 1e-6
 
 // owner ids of the Trk params, 0 stays "no owner id"
 enum trkParamId {
@@ -97,6 +99,18 @@ TRANSPORT_GRID transport_grid(const TRANSPORT_POS *pos, double step) {
     return grid;
 }
 
+NFRAMES_T transport_offset_at(const TRANSPORT_POS *pos, double beat) {
+    double exact = (double)pos->anchor_frame +
+                   (beat - pos->anchor_beat) / pos->beats_per_frame;
+    // a beat on a frame often comes out a hair past it
+    int64_t frame = (int64_t)ceil(exact - TRANSPORT_FRAME_SLACK);
+    if (frame > pos->frame + (int64_t)pos->nframes - 1)
+        frame = pos->frame + (int64_t)pos->nframes - 1;
+    if (frame < pos->frame)
+        frame = pos->frame;
+    return (NFRAMES_T)(frame - pos->frame);
+}
+
 bool transport_grid_next(TRANSPORT_GRID *grid, NFRAMES_T *offset,
                          int64_t *idx) {
     const TRANSPORT_POS *pos = grid->pos;
@@ -105,17 +119,9 @@ bool transport_grid_next(TRANSPORT_GRID *grid, NFRAMES_T *offset,
     double point = (double)grid->idx * grid->step;
     if (!(point <= pos->grid_to))
         return false;
-    // the first frame at or after the point, kept inside the cycle - the
-    // range already decided the point is this cycle's
-    double exact = (double)pos->anchor_frame +
-                   (point - pos->anchor_beat) / pos->beats_per_frame;
-    int64_t frame = (int64_t)ceil(exact);
-    if (frame < pos->frame)
-        frame = pos->frame;
-    if (frame > pos->frame + (int64_t)pos->nframes - 1)
-        frame = pos->frame + (int64_t)pos->nframes - 1;
+    // the range already decided the point is this cycle's
     if (offset)
-        *offset = (NFRAMES_T)(frame - pos->frame);
+        *offset = transport_offset_at(pos, point);
     if (idx)
         *idx = grid->idx;
     grid->idx++;
