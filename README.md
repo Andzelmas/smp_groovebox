@@ -36,7 +36,7 @@ To leave the "early development stage" the smp_groovebox needs:
 - A library boundary - so using smp_groovebox public headers is safe and a refactor does not break a projects code. 
 - Control protocol (for communications over a socket)
 
-The code already separates the ui layer from everything else, though the Sequencer and Recorder has to happen before the proper library migration.
+The code already separates the ui layer from everything else, though the Recorder, Sampler and Undo has to happen before the proper library migration.
 
 ## Installing
 
