@@ -237,6 +237,21 @@ static const char *helper_action_label(const DataAction *action) {
     return action->label ? action->label : "action";
 }
 
+// root's Undo, or its Redo: the z / Z keys
+static void helper_history_key(UI_LAYER *ui_layer, bool redo, char *msg, size_t cap) {
+    char label[160];
+    DataActionResult result = ui_nav_history_run(ui_layer, redo, label, sizeof(label));
+    if (result == DATA_ACTION_ERR_NOT_ALLOWED)
+        snprintf(msg, cap, "Nothing to %s.", redo ? "redo" : "undo");
+    else if (result == DATA_ACTION_ERR_STALE) {
+        // a long label is cut, never what happened
+        static const char gone[] = ": what is gone could not be restored.";
+        int shown = cap > sizeof(gone) ? (int)(cap - sizeof(gone)) : 0;
+        snprintf(msg, cap, "%.*s%s", shown, label, gone);
+    } else
+        helper_action_result_msg(result, label, msg, cap);
+}
+
 // each action gets the first free letter of its label, else any free letter.
 // Disabled actions keep theirs, so the other keys do not shift
 static void helper_action_list_assign_keys(ACTION_LIST *list) {
@@ -746,7 +761,8 @@ static void helper_notes_render(UI_LAYER *ui_layer, const NOTES_VIEW *view, cons
     }
     printf("\nq2w3er5t6y7u i9o0p note  hjkl move  J/K jump  g/G first/last  </> octave\n"
            "[/] steps a beat  ;/' jump  -/+ velocity  ,/. length  x delete  f follow\n"
-           "SPACE launch / stop  \" jump after notes  Tab actions  m mark  ` marks  ESC back\n");
+           "SPACE launch / stop  \" jump after notes  Tab actions  m mark  ` marks  ESC back\n"
+           "z undo  Z redo\n");
     printf("\nMessages:\n");
     if (msg[0])
         printf("%s\n", msg);
@@ -878,6 +894,10 @@ static ViewNext helper_notes_key(UI_LAYER *ui_layer, UI_STATE *state, NOTES_VIEW
     case 'f':
         s->follow = !s->follow;
         break;
+    case 'z':
+    case 'Z':
+        helper_history_key(ui_layer, input == 'Z', msg, cap);
+        return VIEW_STAY;
     }
     if (result != DATA_ACTION_OK)
         helper_action_result_msg(result, what, msg, cap);
@@ -1363,7 +1383,8 @@ int main() {
         // system messages
         printf("\nNavigate with h,j,k,l.\nChange param values with -/+.\n"
                "Open actions with Tab. Edit a clip's notes with e\n"
-               "Mark where you are with m, see the marks with `\n");
+               "Mark where you are with m, see the marks with `\n"
+               "Undo with z, redo with Z\n");
         printf("\nMessages:\n");
         if (action_status_msg[0])
             printf("%s\n", action_status_msg);
@@ -1437,6 +1458,11 @@ int main() {
                              "Notes: hover a clip or go into one.");
                 break;
             }
+            case 'z':
+            case 'Z':
+                helper_history_key(ui_layer, input == 'Z', action_status_msg,
+                                   sizeof(action_status_msg));
+                break;
             case 'q':
                 exit = 1;
                 break;

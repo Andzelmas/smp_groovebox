@@ -335,19 +335,12 @@ static bool song_word_num(const char *word, const char *prefix, uint64_t max,
     return true;
 }
 
-// a param a song keeps: one with a key the user can set, not the playhead
-static bool song_param_kept(PRM_CONTAIN *container, int val_id) {
-    const char *key = param_get_key(container, val_id);
-    return key && key[0] != '\0' && !param_is_readonly(container, val_id) &&
-           (param_get_flags(container, val_id) & PARAM_FLAG_NO_SAVE) == 0;
-}
-
 // container's kept params' values, by key
 static JSON_VAL *song_params_write(JSON_DOC *doc, PRM_CONTAIN *container) {
     JSON_VAL *values = json_new_object(doc);
     unsigned int count = param_return_num_params(container, 0);
     for (unsigned int val_id = 0; val_id < count; val_id++) {
-        if (!song_param_kept(container, (int)val_id))
+        if (!param_is_kept(container, (int)val_id))
             continue;
         // json has no NaN / Inf, such a value is left out
         PARAM_T value = param_get_raw_value(container, (int)val_id);
@@ -365,7 +358,7 @@ static void song_params_read(PRM_CONTAIN *container, const JSON_VAL *values,
                              const char *file, const char *where) {
     unsigned int count = param_return_num_params(container, 0);
     for (unsigned int val_id = 0; val_id < count; val_id++) {
-        if (!song_param_kept(container, (int)val_id))
+        if (!param_is_kept(container, (int)val_id))
             continue;
         const char *key = param_get_key(container, (int)val_id);
         const JSON_VAL *v = json_get(values, key);

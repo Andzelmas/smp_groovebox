@@ -51,6 +51,10 @@ typedef struct _cx {
 // size of the context layer's change log. ui views consume it at their own
 // pace, and a view that falls behind gets NAV_POLL_OVERFLOW and rebuilds.
 #define APP_INTRF_CX_EVENT_RING 1024
+// a context's actions read to find one's label
+#define APP_INTRF_ACTIONS_MAX 32
+// longest undo step label, with its NUL
+#define APP_INTRF_STEP_LABEL 128
 
 typedef struct _app_intrf {
     CX *cx_root;
@@ -679,6 +683,23 @@ size_t nav_cx_seq_query(APP_INTRF *app_intrf, ContextId context, uint32_t from,
     return data_seq_query(&cx->data, from, to, kinds, out, cap);
 }
 
+// what one call from a UI changes is one undo step, named by what (the
+// action's label) and the context's name: "Transpose Clip_3"
+static void app_intrf_step_begin(APP_INTRF *app_intrf, CX *cx,
+                                 const char *what) {
+    const char *name = data_name(&cx->data);
+    char label[APP_INTRF_STEP_LABEL];
+    if (what && name)
+        snprintf(label, sizeof(label), "%s %s", what, name);
+    else
+        snprintf(label, sizeof(label), "%s", what ? what : name ? name : "");
+    data_history_begin(&app_intrf->cx_root->data, label);
+}
+
+static void app_intrf_step_end(APP_INTRF *app_intrf) {
+    data_history_end(&app_intrf->cx_root->data);
+}
+
 DataActionResult nav_cx_seq_edit(APP_INTRF *app_intrf, ContextId context,
                                  DataSeqEdit *edits, size_t count) {
     if (!app_intrf || context == CONTEXT_ID_NULL)
@@ -686,7 +707,9 @@ DataActionResult nav_cx_seq_edit(APP_INTRF *app_intrf, ContextId context,
     CX *cx = ht_get(app_intrf->cx_hashtable, context);
     if (!cx)
         return DATA_ACTION_ERR_INVALID;
+    app_intrf_step_begin(app_intrf, cx, "Edit");
     DataActionResult result = data_seq_edit(&cx->data, edits, count);
+    app_intrf_step_end(app_intrf);
     app_intrf_sync(app_intrf);
     return result;
 }
@@ -755,6 +778,16 @@ bool nav_cx_list_at(APP_INTRF *app_intrf, ContextId context, DataListId list,
     return data_list_at(&cx->data, list, partial, branch, idx, out);
 }
 
+// the label of context's action req runs, NULL when it has none
+static const char *app_intrf_action_label(CX *cx, const DataActionReq *req) {
+    DataAction actions[APP_INTRF_ACTIONS_MAX];
+    size_t count = data_action_list(&cx->data, actions, APP_INTRF_ACTIONS_MAX);
+    for (size_t i = 0; i < count && i < APP_INTRF_ACTIONS_MAX; i++)
+        if (actions[i].type == req->type && actions[i].id == req->id)
+            return actions[i].label;
+    return NULL;
+}
+
 DataActionResult nav_cx_action_do(APP_INTRF *app_intrf, ContextId context,
                                   const DataActionReq *req,
                                   ContextId *out_new) {
@@ -767,7 +800,9 @@ DataActionResult nav_cx_action_do(APP_INTRF *app_intrf, ContextId context,
         return DATA_ACTION_ERR_INVALID;
 
     ContextId new_id = CONTEXT_ID_NULL;
+    app_intrf_step_begin(app_intrf, cx, app_intrf_action_label(cx, req));
     DataActionResult result = data_action_do(&cx->data, req, &new_id);
+    app_intrf_step_end(app_intrf);
 
     // synchronously reconcile before returning to the caller, so
     // the CX tree, its change log, and out_new below are already consistent

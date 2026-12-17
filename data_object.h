@@ -39,6 +39,8 @@ typedef enum {
     DATA_CAP_SEQ_EVENTS = 1 << 7,
     // playhead
     DATA_CAP_PLAYHEAD = 1 << 8,
+    // history_begin/history_end, on the root
+    DATA_CAP_HISTORY = 1 << 9,
 } DataCapabilities;
 
 struct DataOps {
@@ -104,6 +106,12 @@ struct DataOps {
     // DATA_CAP_PLAYHEAD
     // fill *out. Return false (*out zeroed) on error
     bool (*playhead)(void *user_data, DataSeqPlayhead *out);
+
+    // DATA_CAP_HISTORY
+    // what changes between a begin and its end is one undo step. They nest:
+    // the outermost pair makes the step, its label (copied) names it
+    void (*history_begin)(void *user_data, const char *label);
+    void (*history_end)(void *user_data);
 
     // DATA_CAP_ACTIONS - see data_actions.h for the flow and struct docs.
     // action_list and action_do also get the DataObject's root_user_data.
@@ -238,6 +246,17 @@ static inline bool data_playhead(const DataObject *obj,
     if (!data_obj_has(obj, DATA_CAP_PLAYHEAD) || !obj->ops->playhead)
         return false;
     return obj->ops->playhead(obj->user_data, out);
+}
+
+static inline void data_history_begin(const DataObject *obj,
+                                      const char *label) {
+    if (data_obj_has(obj, DATA_CAP_HISTORY) && obj->ops->history_begin)
+        obj->ops->history_begin(obj->user_data, label);
+}
+
+static inline void data_history_end(const DataObject *obj) {
+    if (data_obj_has(obj, DATA_CAP_HISTORY) && obj->ops->history_end)
+        obj->ops->history_end(obj->user_data);
 }
 
 static inline ContextId data_id(const DataObject *obj) {

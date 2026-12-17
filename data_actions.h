@@ -48,6 +48,11 @@ typedef enum {
     DATA_ACTION_RENAME,       // give the context another name, "" for its
                                // default one
     DATA_ACTION_RECORD,       // record into the context (a clip), a toggle
+    DATA_ACTION_UNDO,         // take back the last step, labelled with it.
+                               // ERR_STALE: what some of it changed is gone,
+                               // the rest is taken back
+    DATA_ACTION_REDO,         // do again the last step taken back, ERR_STALE
+                               // as for Undo
 } DataActionType;
 
 typedef enum {
@@ -80,7 +85,9 @@ typedef struct {
     // tells apart actions of one type on one context, 0 when there is one.
     // Opaque to the caller, which hands it back with the type
     uint32_t id;
-    const char *label;      // borrowed, static in the data layer
+    // borrowed, static in the data layer. Its text may change at the
+    // context's next action list (Undo / Redo's do): copy it to keep it
+    const char *label;
     const char *tooltip;
     bool enabled;
     // a toggle that is on, false for any other action
@@ -158,6 +165,7 @@ typedef struct {
         } notes;
         // DATA_ACTION_REMOVE, DATA_ACTION_REFRESH, DATA_ACTION_COMMAND,
         // DATA_ACTION_LAUNCH, DATA_ACTION_STOP, DATA_ACTION_CLEAR,
-        // DATA_ACTION_DUPLICATE, DATA_ACTION_RECORD: no payload
+        // DATA_ACTION_DUPLICATE, DATA_ACTION_RECORD, DATA_ACTION_UNDO,
+        // DATA_ACTION_REDO: no payload
     };
 } DataActionReq;

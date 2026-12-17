@@ -325,6 +325,10 @@ unsigned int param_is_hidden(PRM_CONTAIN *param_container, int val_id);
 // mirrors param_is_hidden.
 unsigned int param_is_readonly(PRM_CONTAIN *param_container, int val_id);
 
+// a param a song keeps and an undo restores: one with a key the user can
+// set, not the playhead. ui-only
+bool param_is_kept(PRM_CONTAIN *param_container, int val_id);
+
 // get if the parameter represents an enumerated value (PARAM_FLAG_ENUM) -
 // ui-only, mirrors param_is_hidden.
 unsigned int param_is_enum(PRM_CONTAIN *param_container, int val_id);

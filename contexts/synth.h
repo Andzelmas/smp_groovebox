@@ -33,7 +33,7 @@ void* synth_osc_return(SYNTH_DATA* synth_data, unsigned int osc_num);
 //valid while the synth exists. NULL on error.
 const char* synth_osc_name(void* osc);
 //return the oscillator's identity uid (0 on error). Oscillators are fixed, so
-//this is just the (stable) slot number.
+//this is just the (stable) slot number + 1, as 0 means none.
 uint32_t synth_osc_uid(void* osc);
 
 // return this oscillator's own param container, NULL on error/none yet

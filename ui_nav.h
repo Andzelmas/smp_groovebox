@@ -135,6 +135,12 @@ DataActionResult ui_nav_action_run_number(UI_LAYER *ui_layer, const UI_NAV_ACTIO
 DataActionResult ui_nav_action_run_text(UI_LAYER *ui_layer, const UI_NAV_ACTION *action,
                                         const char *text, ContextId *out_new);
 
+// run the root's Undo, or its Redo. label (may be NULL) gets its label as it was
+// before the run ("Undo Adjust Tempo"), "" when the root has none.
+// ERR_NOT_ALLOWED, nothing changed, when there is nothing to take back or redo
+DataActionResult ui_nav_history_run(UI_LAYER *ui_layer, bool redo, char *label,
+                                    size_t label_cap);
+
 // what narrows a list. The two parts compose
 typedef struct _ui_nav_list_filter{
     uint64_t group;   // DataChoice.group_key to keep, 0 = every group

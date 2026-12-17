@@ -1218,6 +1218,12 @@ unsigned int param_is_readonly(PRM_CONTAIN *param_container, int val_id) {
     return (param_container->ui_params[val_id]->flags & PARAM_FLAG_READONLY) != 0;
 }
 
+bool param_is_kept(PRM_CONTAIN *param_container, int val_id) {
+    const char *key = param_get_key(param_container, val_id);
+    return key && key[0] != '\0' && !param_is_readonly(param_container, val_id) &&
+           (param_get_flags(param_container, val_id) & PARAM_FLAG_NO_SAVE) == 0;
+}
+
 unsigned int param_is_enum(PRM_CONTAIN *param_container, int val_id) {
     if (!param_container)
         return 0;
