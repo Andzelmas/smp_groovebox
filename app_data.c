@@ -1657,11 +1657,22 @@ static size_t cx_clip_child_count(void *user_data) {
 static bool cx_clip_child_at(void *user_data, size_t idx, DataObject *out) {
     return cx_param_level_at(cx_clip_params(user_data), 0, idx, out);
 }
+// a Record toggle on the clip is on: it records and goes on, or waits to
+static bool clip_record_on(uint32_t flags) {
+    return (flags & SEQ_CLIP_REC_QUEUED) ||
+           ((flags & SEQ_CLIP_RECORDING) && !(flags & SEQ_CLIP_REC_STOPPING));
+}
+static bool clip_armed(SEQUENCER *seq, int clip) {
+    return seq_track_armed(
+        seq, seq_track_find_uid(seq, seq_clip_track_uid(seq, clip)));
+}
 static size_t cx_clip_action_list(void *user_data, void *root_user_data,
                                   DataAction *out, size_t cap) {
-    (void)user_data;
-    if (!out)
+    SEQUENCER *seq;
+    int clip;
+    if (!out || !seq_clip_resolve(user_data, &seq, &clip))
         return 0;
+    bool recording = clip_record_on(seq_clip_play_state(seq, clip, NULL));
     size_t n = 0;
     if (n < cap)
         out[n++] = (DataAction){
@@ -1723,6 +1734,16 @@ static size_t cx_clip_action_list(void *user_data, void *root_user_data,
         out[n++] = app_param_config_reload_action(root_user_data);
     if (n < cap)
         out[n++] = app_rename_action();
+    if (n < cap)
+        out[n++] = (DataAction){
+            .type = DATA_ACTION_RECORD,
+            .label = "Record",
+            .tooltip = "Record the track's MIDI in into this clip from its "
+                       "next Quant boundary, or stop recording there",
+            .enabled = recording || clip_armed(seq, clip),
+            .active = recording,
+            .style = DATA_ACTION_STYLE_NORMAL,
+        };
     return n;
 }
 static size_t cx_clip_action_args(void *user_data, DataActionType type,
@@ -1795,6 +1816,16 @@ static DataActionResult cx_clip_action_do(void *user_data, void *root_user_data,
     case DATA_ACTION_LAUNCH:
         return seq_clip_launch(seq, clip) == 0 ? DATA_ACTION_OK
                                                : DATA_ACTION_ERR_DATA;
+    case DATA_ACTION_RECORD: {
+        int res = 0;
+        if (clip_record_on(seq_clip_play_state(seq, clip, NULL)))
+            res = seq_clip_record_end(seq, clip);
+        else if (clip_armed(seq, clip))
+            res = seq_clip_record(seq, clip);
+        else
+            return DATA_ACTION_ERR_NOT_ALLOWED;
+        return res == 0 ? DATA_ACTION_OK : DATA_ACTION_ERR_DATA;
+    }
     case DATA_ACTION_QUANTIZE:
     case DATA_ACTION_TRANSPOSE:
     case DATA_ACTION_VELOCITY_SCALE:
@@ -1832,7 +1863,10 @@ _Static_assert((int)DATA_SEQ_EDIT_INSERT == (int)SEQ_EDIT_INSERT &&
                "edit ops");
 _Static_assert(DATA_SEQ_PLAYING == SEQ_CLIP_PLAYING &&
                    DATA_SEQ_QUEUED == SEQ_CLIP_QUEUED &&
-                   DATA_SEQ_STOPPING == SEQ_CLIP_STOPPING,
+                   DATA_SEQ_STOPPING == SEQ_CLIP_STOPPING &&
+                   DATA_SEQ_RECORDING == SEQ_CLIP_RECORDING &&
+                   DATA_SEQ_REC_QUEUED == SEQ_CLIP_REC_QUEUED &&
+                   DATA_SEQ_REC_STOPPING == SEQ_CLIP_REC_STOPPING,
                "play flags");
 _Static_assert(DATA_SEQ_LANES == SEQ_LANES, "lanes");
 
@@ -3103,6 +3137,17 @@ static void app_log_midi_drops(void *arg, const GraphPortInfo *port,
                        port->name, dropped);
 }
 
+// SEQ_DROPS_FN
+static void app_log_seq_drops(void *arg, int track_id, uint32_t takes,
+                              uint32_t echoed) {
+    const char *name = seq_track_name(((APP_INFO *)arg)->seq, track_id);
+    if (takes)
+        log_append_logfile("%s: %u recorded notes lost\n", name, takes);
+    if (echoed)
+        log_append_logfile("%s: %u echoed MIDI events dropped\n", name,
+                           echoed);
+}
+
 static void app_log_delay_clamp(void *arg, const GraphPortInfo *from,
                                 const GraphPortInfo *to, uint32_t needed,
                                 uint32_t max) {
@@ -3377,6 +3422,7 @@ void app_data_update(void *root_user_data) {
         log_append_logfile("Exposed port latency capped - a loop through "
                            "another program?\n");
     graph_midi_drops_take(app_data->graph, app_log_midi_drops, app_data);
+    seq_drops_take(app_data->seq, app_log_seq_drops, app_data);
 
     // now that all rt->ui messages are drained, turn each module's "my contents
     // is dirty" flag into a CHILDREN_CHANGED event.

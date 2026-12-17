@@ -47,6 +47,7 @@ typedef enum {
     DATA_ACTION_DUPLICATE,    // a copy of the context, out_new
     DATA_ACTION_RENAME,       // give the context another name, "" for its
                                // default one
+    DATA_ACTION_RECORD,       // record into the context (a clip), a toggle
 } DataActionType;
 
 typedef enum {
@@ -157,6 +158,6 @@ typedef struct {
         } notes;
         // DATA_ACTION_REMOVE, DATA_ACTION_REFRESH, DATA_ACTION_COMMAND,
         // DATA_ACTION_LAUNCH, DATA_ACTION_STOP, DATA_ACTION_CLEAR,
-        // DATA_ACTION_DUPLICATE: no payload
+        // DATA_ACTION_DUPLICATE, DATA_ACTION_RECORD: no payload
     };
 } DataActionReq;

@@ -548,6 +548,16 @@ static const char *helper_notes_state(uint32_t flags) {
     return "stopped";
 }
 
+static const char *helper_notes_rec_state(uint32_t flags) {
+    if (flags & DATA_SEQ_REC_STOPPING)
+        return ", recording, ends next";
+    if (flags & DATA_SEQ_RECORDING)
+        return ", recording";
+    if (flags & DATA_SEQ_REC_QUEUED)
+        return ", records next";
+    return "";
+}
+
 static void helper_notes_length_text(uint32_t length, uint32_t step, char *out, size_t cap) {
     if (length % step == 0)
         snprintf(out, cap, "%u step%s", length / step, length == step ? "" : "s");
@@ -631,9 +641,9 @@ static void helper_notes_render(UI_LAYER *ui_layer, const NOTES_VIEW *view, cons
 
     uint32_t bars = ph->length / f->bar;
     uint32_t steps = ui_nav_note_session_steps(s);
-    printf("%u/%u, %u bar%s, %u step%s a beat | %s", f->bar / f->beat, 4 * DATA_SEQ_PPQ / f->beat,
-           bars, bars == 1 ? "" : "s", steps, steps == 1 ? "" : "s",
-           helper_notes_state(ph->flags));
+    printf("%u/%u, %u bar%s, %u step%s a beat | %s%s", f->bar / f->beat,
+           4 * DATA_SEQ_PPQ / f->beat, bars, bars == 1 ? "" : "s", steps, steps == 1 ? "" : "s",
+           helper_notes_state(ph->flags), helper_notes_rec_state(ph->flags));
     if (ph->flags & DATA_SEQ_PLAYING) {
         char at[32];
         helper_notes_position(f, ph->tick, at, sizeof(at));
@@ -693,7 +703,7 @@ static void helper_notes_render(UI_LAYER *ui_layer, const NOTES_VIEW *view, cons
     }
     printf("\nq2w3er5t6y7u i9o0p note  hjkl move  J/K bar  g/G first/last  </> octave\n"
            "[/] steps a beat  -/+ velocity  ,/. length  x delete  f follow\n"
-           "Q quantize to the steps  SPACE launch / stop  ESC back\n");
+           "Q quantize to the steps  SPACE launch / stop  R record  ESC back\n");
     printf("\nMessages:\n");
     if (msg[0])
         printf("%s\n", msg);
@@ -704,6 +714,22 @@ static void helper_notes_launch_stop(UI_LAYER *ui_layer, const NOTES_VIEW *view,
     UI_NAV_ACTION action;
     if (!ui_nav_clip_toggle_action(ui_layer, view->tracker.notes.clip, &action)) {
         snprintf(msg, cap, "Launch / stop: not here.");
+        return;
+    }
+    helper_action_result_msg(ui_nav_action_run(ui_layer, &action, NULL),
+                             helper_action_label(&action.action), msg, cap);
+}
+
+static void helper_notes_record(UI_LAYER *ui_layer, const NOTES_VIEW *view, char *msg,
+                                size_t cap) {
+    UI_NAV_ACTION action;
+    if (!ui_nav_context_action_find(ui_layer, view->tracker.notes.clip, DATA_ACTION_RECORD,
+                                    &action)) {
+        snprintf(msg, cap, "Record: not here.");
+        return;
+    }
+    if (!action.action.enabled) {
+        snprintf(msg, cap, "Record: arm the track first.");
         return;
     }
     helper_action_result_msg(ui_nav_action_run(ui_layer, &action, NULL),
@@ -779,6 +805,9 @@ static bool helper_notes_key(UI_LAYER *ui_layer, NOTES_VIEW *view, int input, ch
         break;
     case ' ':
         helper_notes_launch_stop(ui_layer, view, msg, cap);
+        break;
+    case 'R':
+        helper_notes_record(ui_layer, view, msg, cap);
         break;
     case 'f':
         s->follow = !s->follow;

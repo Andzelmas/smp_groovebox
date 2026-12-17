@@ -14,12 +14,17 @@
 // A track plays one clip at a time from its anchor beat while the transport
 // rolls, as note on / off on the track's channel: looping, or once when the
 // clip's Loop is off - at its length the track stops itself. Loop turned off
-// while it plays: the pass under way is the last
+// while it plays: the pass under way is the last.
+// An armed track records what its MIDI in plays into the clip it plays, as
+// notes at the ticks where the player heard them: shifted back by the in's
+// latency since the audio interface and the out's until it. Monitor echoes
+// the in to the out on the track's Channel
 
 typedef struct _sequencer SEQUENCER;
 
-// a track node's MIDI output
-#define SEQ_TRACK_PORT_NAME "midi_out"
+// a track node's MIDI ports
+#define SEQ_TRACK_OUT_NAME "midi_out"
+#define SEQ_TRACK_IN_NAME "midi_in"
 
 // the Quant param's values
 typedef enum {
@@ -27,6 +32,20 @@ typedef enum {
     SEQ_QUANT_BEAT,
     SEQ_QUANT_OFF,
 } SeqQuant;
+
+// the Monitor param's values: when the in is echoed. AUTO: while armed
+typedef enum {
+    SEQ_MONITOR_OFF = 0,
+    SEQ_MONITOR_AUTO,
+    SEQ_MONITOR_IN,
+} SeqMonitor;
+
+// the Rec_Mode param's values. REPLACE: the first clip length a recording
+// passes loses the notes it had there
+typedef enum {
+    SEQ_REC_OVERDUB = 0,
+    SEQ_REC_REPLACE,
+} SeqRecMode;
 
 // event ticks per quarter note, and per whole note: a beat of a meter's den
 // is SEQ_TICKS_WHOLE / den ticks
@@ -93,10 +112,20 @@ typedef struct {
 } SEQ_EVENTS_ITER;
 
 // seq_clip_play_state's flags. PLAYING and QUEUED: it starts again at the
-// next boundary. STOPPING: a Stop ends it there
+// next boundary. STOPPING: a Stop ends it there. REC_QUEUED: its recording
+// starts at the next boundary, REC_STOPPING: ends there
 #define SEQ_CLIP_PLAYING (1u << 0)
 #define SEQ_CLIP_QUEUED (1u << 1)
 #define SEQ_CLIP_STOPPING (1u << 2)
+#define SEQ_CLIP_RECORDING (1u << 3)
+#define SEQ_CLIP_REC_QUEUED (1u << 4)
+#define SEQ_CLIP_REC_STOPPING (1u << 5)
+
+// what a track lost since the last seq_drops_take: recorded notes (or
+// Replace's erases) the queue to main had no room for, echoed messages the
+// out had none for
+typedef void (*SEQ_DROPS_FN)(void *arg, int track_id, uint32_t takes,
+                             uint32_t echoed);
 
 // a track's node goes on graph, owned by (track_tag, the track's uid), and
 // follows transport. NULL on failure
@@ -111,15 +140,17 @@ void seq_clean(SEQUENCER *seq);
 // was a track or a clip added or removed since the last call. Check-and-clear
 bool seq_changed(SEQUENCER *seq);
 
-// compiles the clips whose events or length changed and hands each track's
-// process its clips as they are now; frees what no process reads any more.
-// Call regularly. -1 when an allocation failed - what was handed over stays,
-// the next call retries
+// adds the notes the tracks recorded to their clips, compiles the clips whose
+// events or length changed and hands each track's process its clips as they
+// are now; frees what no process reads any more. Call regularly. -1 when an
+// allocation failed - what was handed over stays, the next call retries
 int seq_update(SEQUENCER *seq);
+// fn gets each track that lost something since the last call
+void seq_drops_take(SEQUENCER *seq, SEQ_DROPS_FN fn, void *arg);
 
 // a new track at the end, "Track_N" for N = num, or the lowest N no track has
-// when num is 0 or taken, with its node and a MIDI out. Its params: Channel,
-// Mute, Quant. Returns its uid, 0 on failure
+// when num is 0 or taken, with its node, a MIDI out and a MIDI in. Its params:
+// Channel, Mute, Quant, Arm, Monitor, Rec_Mode. Returns its uid, 0 on failure
 uint32_t seq_track_add(SEQUENCER *seq, uint32_t num);
 // the track, its clips and its node with the node's edges - the graph ends
 // the notes they left sounding. -1 on error
@@ -134,6 +165,8 @@ unsigned int seq_track_count(SEQUENCER *seq);
 int seq_track_at(SEQUENCER *seq, unsigned int idx);
 // every track_id is below it, an empty slot's included
 unsigned int seq_track_slots(SEQUENCER *seq);
+// its Arm param's ui value
+bool seq_track_armed(SEQUENCER *seq, int track_id);
 // -1 when no track has it
 int seq_track_find_uid(SEQUENCER *seq, uint32_t uid);
 // 0 / NULL for an empty slot or on error. The name is the track's, valid
@@ -167,6 +200,14 @@ int seq_clip_remove(SEQUENCER *seq, int clip_id);
 // boundary becomes the clip's anchor, its tick 0. Runs seq_update first, so
 // the process has the clip. -1 also when it could not be handed over
 int seq_clip_launch(SEQUENCER *seq, int clip_id);
+// queues the clip's recording, as seq_clip_launch: at the boundary a clip
+// that does not play starts there recording, the playing one records from
+// there on. The track records only while armed; a disarm ends it at once, a
+// Stop, a launch or another clip's recording at their boundary
+int seq_clip_record(SEQUENCER *seq, int clip_id);
+// queues the end of the clip's recording at the next boundary, it plays on.
+// Replaces a recording of it that waits
+int seq_clip_record_end(SEQUENCER *seq, int clip_id);
 // the track's clips in order, as seq_track_count / seq_track_at
 unsigned int seq_clip_count(SEQUENCER *seq, int track_id);
 int seq_clip_at(SEQUENCER *seq, int track_id, unsigned int idx);
@@ -190,9 +231,9 @@ uint32_t seq_clip_ticks(SEQUENCER *seq, int clip_id);
 // untouched) on error
 bool seq_clip_meter(SEQUENCER *seq, int clip_id, uint32_t *out_bar,
                     uint32_t *out_beat);
-// SEQ_CLIP_PLAYING / _QUEUED / _STOPPING as of the process's last cycle and
-// the requests since, *out_tick the clip tick that cycle reached while it
-// plays (0 otherwise, and for a one-shot waiting for its start). 0 on error
+// SEQ_CLIP_* as of the process's last cycle and the requests since,
+// *out_tick the clip tick that cycle reached while it plays (0 otherwise, and
+// for a one-shot waiting for its start). 0 on error
 uint32_t seq_clip_play_state(SEQUENCER *seq, int clip_id, uint32_t *out_tick);
 
 // A clip's events, sorted by start then id. After every edit a NOTE ends at
