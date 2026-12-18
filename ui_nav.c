@@ -1523,3 +1523,13 @@ DataActionResult ui_nav_tracker_length(UI_LAYER *ui_layer, UI_NAV_TRACKER *track
                          : UINT32_MAX;
     return ui_nav_note_session_length(ui_layer, s, longer, until);
 }
+
+DataActionResult ui_nav_tracker_delete(UI_LAYER *ui_layer, UI_NAV_TRACKER *tracker, bool back){
+    if(!tracker)
+        return DATA_ACTION_ERR_INVALID;
+    UI_NAV_NOTE_SESSION *s = &tracker->notes;
+    DataActionResult result = ui_nav_note_session_delete(ui_layer, s);
+    if(result == DATA_ACTION_OK && tracker->delete_jumps && !s->follow)
+        ui_nav_note_session_move(s, 0, back ? -1 : 1);
+    return result;
+}

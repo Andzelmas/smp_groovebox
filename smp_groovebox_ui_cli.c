@@ -714,7 +714,11 @@ static void helper_notes_render(UI_LAYER *ui_layer, const NOTES_VIEW *view, cons
         printf("jump %u step%s", jump, jump == 1 ? "" : "s");
     else
         printf("jump a bar");
-    printf("%s\n%*s", tr->enter_jumps ? ", after notes" : "", NOTES_LABEL_W, "");
+    if (tr->enter_jumps || tr->delete_jumps)
+        printf(", after %s%s%s", tr->enter_jumps ? "notes" : "",
+               tr->enter_jumps && tr->delete_jumps ? " and " : "",
+               tr->delete_jumps ? "deletes" : "");
+    printf("\n%*s", NOTES_LABEL_W, "");
     for (uint32_t c = 0; c < tr->lanes; c++) {
         char head[16];
         snprintf(head, sizeof(head), "lane %u", tr->first_lane + c + 1);
@@ -760,9 +764,9 @@ static void helper_notes_render(UI_LAYER *ui_layer, const NOTES_VIEW *view, cons
         printf("\n");
     }
     printf("\nq2w3er5t6y7u i9o0p note  hjkl move  J/K jump  g/G first/last  </> octave\n"
-           "[/] steps a beat  ;/' jump  -/+ velocity  ,/. length  x delete  f follow\n"
-           "SPACE launch / stop  \" jump after notes  Tab actions  m mark  ` marks  ESC back\n"
-           "z undo  Z redo\n");
+           "[/] steps a beat  ;/' jump  -/+ velocity  ,/. length  x/BS delete  f follow\n"
+           "SPACE launch / stop  Tab actions  m mark  ` marks  ESC back\n"
+           "\" jump after notes  : jump after deletes (BS up)  z undo  Z redo\n");
     printf("\nMessages:\n");
     if (msg[0])
         printf("%s\n", msg);
@@ -871,6 +875,9 @@ static ViewNext helper_notes_key(UI_LAYER *ui_layer, UI_STATE *state, NOTES_VIEW
     case '"':
         tr->enter_jumps = !tr->enter_jumps;
         break;
+    case ':':
+        tr->delete_jumps = !tr->delete_jumps;
+        break;
     case '-':
     case '+':
     case '=':
@@ -886,7 +893,7 @@ static ViewNext helper_notes_key(UI_LAYER *ui_layer, UI_STATE *state, NOTES_VIEW
     case '\b':
     case 127:
         what = "Delete";
-        result = ui_nav_note_session_delete(ui_layer, s);
+        result = ui_nav_tracker_delete(ui_layer, tr, input != 'x');
         break;
     case ' ':
         helper_notes_launch_stop(ui_layer, view, msg, cap);

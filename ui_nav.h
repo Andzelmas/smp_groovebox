@@ -562,6 +562,7 @@ typedef struct _ui_nav_tracker{
     size_t count;        // notes the window showed, laid out up to the cap
     int octave;          // of note keys: its C is pitch (octave + 1) * 12, -1..9
     bool enter_jumps;    // enter moves the cursor a jump, not a row
+    bool delete_jumps;   // delete moves the cursor a jump
 } UI_NAV_TRACKER;
 
 // open tracker on clip after closing the clip it holds. The tracker kept for
@@ -604,3 +605,7 @@ DataActionResult ui_nav_tracker_enter(UI_LAYER *ui_layer, UI_NAV_TRACKER *tracke
 // ui_nav_note_session_length, a longer note ending by the next one in its lane
 DataActionResult ui_nav_tracker_length(UI_LAYER *ui_layer, UI_NAV_TRACKER *tracker,
                                        bool longer);
+
+// ui_nav_note_session_delete, then with delete_jumps a jump down (up when
+// back), on no note too, unless following
+DataActionResult ui_nav_tracker_delete(UI_LAYER *ui_layer, UI_NAV_TRACKER *tracker, bool back);
