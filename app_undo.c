@@ -127,7 +127,10 @@ static bool param_target_read(const APP_UNDO *undo, const void *target,
 }
 
 static void *param_capture(void *user_data, const void *target,
-                           size_t target_size, size_t *out_size) {
+                           size_t target_size, const void *like,
+                           size_t like_size, size_t *out_size) {
+    (void)like;
+    (void)like_size;
     PRM_CONTAIN *params;
     int val_id;
     if (!param_target_read(user_data, target, target_size, &params, &val_id))
@@ -158,7 +161,10 @@ static const HISTORY_KIND param_kind = {
 // NAME: target is the owner, the image its name with the NUL, "" for the
 // default one
 static void *name_capture(void *user_data, const void *target,
-                          size_t target_size, size_t *out_size) {
+                          size_t target_size, const void *like,
+                          size_t like_size, size_t *out_size) {
+    (void)like;
+    (void)like_size;
     const UNDO_MODULES *m = &((APP_UNDO *)user_data)->modules;
     UNDO_OWNER owner;
     if (target_size != sizeof(owner))
@@ -239,7 +245,10 @@ static bool link_want(const void *image, size_t size, bool *out) {
 }
 
 static void *graph_link_capture(void *user_data, const void *target,
-                                size_t target_size, size_t *out_size) {
+                                size_t target_size, const void *like,
+                                size_t like_size, size_t *out_size) {
+    (void)like;
+    (void)like_size;
     GRAPH *graph = ((APP_UNDO *)user_data)->modules.graph;
     LINK_PAIR pair;
     GraphPortInfo info;
@@ -272,7 +281,10 @@ static const HISTORY_KIND graph_link_kind = {
 };
 
 static void *backend_link_capture(void *user_data, const void *target,
-                                  size_t target_size, size_t *out_size) {
+                                  size_t target_size, const void *like,
+                                  size_t like_size, size_t *out_size) {
+    (void)like;
+    (void)like_size;
     AUDIO_BACKEND *backend = ((APP_UNDO *)user_data)->modules.backend;
     LINK_PAIR pair;
     BackendPortInfo info;
@@ -305,6 +317,197 @@ static const HISTORY_KIND backend_link_kind = {
     .restore = backend_link_restore,
 };
 
+// NOTES: target is the clip, the image the notes a step touched, sorted by
+// id - present 0 for one the clip did not hold
+typedef struct {
+    uint32_t id;
+    uint32_t start;
+    uint32_t length;
+    uint16_t kind;
+    uint16_t number;
+    int32_t value;
+    uint16_t lane;
+    uint16_t present;
+} UNDO_NOTE;
+_Static_assert(sizeof(UNDO_NOTE) == 24, "images are compared byte for byte");
+
+static UNDO_NOTE note_image(const SEQ_EVENT *ev) {
+    return (UNDO_NOTE){
+        .id = ev->id,
+        .start = ev->start,
+        .length = ev->length,
+        .kind = ev->kind,
+        .number = ev->number,
+        .value = ev->value,
+        .lane = ev->lane,
+        .present = 1,
+    };
+}
+
+static SEQ_EVENT note_event(const UNDO_NOTE *note) {
+    return (SEQ_EVENT){
+        .id = note->id,
+        .start = note->start,
+        .length = note->length,
+        .kind = note->kind,
+        .number = note->number,
+        .value = note->value,
+        .lane = note->lane,
+    };
+}
+
+static int note_id_cmp(const void *key, const void *note) {
+    uint32_t a = *(const uint32_t *)key;
+    uint32_t b = ((const UNDO_NOTE *)note)->id;
+    return (a > b) - (a < b);
+}
+
+// image as notes with rising ids. false when it is not one
+static bool notes_image_read(const void *image, size_t size,
+                             size_t *out_count) {
+    if (!image || size == 0 || size % sizeof(UNDO_NOTE) != 0)
+        return false;
+    const UNDO_NOTE *notes = image;
+    size_t count = size / sizeof(UNDO_NOTE);
+    for (size_t i = 0; i < count; i++)
+        if (notes[i].id == 0 || notes[i].present > 1 ||
+            (i > 0 && notes[i].id <= notes[i - 1].id))
+            return false;
+    *out_count = count;
+    return true;
+}
+
+// the target's clip_id, -1 when it is gone
+static int notes_clip(const UNDO_MODULES *m, const void *target, size_t size) {
+    UNDO_OWNER owner;
+    if (size != sizeof(owner))
+        return -1;
+    memcpy(&owner, target, sizeof(owner));
+    if (owner.tag != m->seq_clip_tag || owner.uid == 0 ||
+        owner.uid > UINT32_MAX)
+        return -1;
+    return seq_clip_find_uid(m->seq, (uint32_t)owner.uid);
+}
+
+// fn gets each event of the clip that like's count notes name, with its note
+static void notes_each(SEQUENCER *seq, int clip, const UNDO_NOTE *like,
+                       size_t count,
+                       void (*fn)(void *arg, size_t at, const SEQ_EVENT *ev),
+                       void *arg) {
+    SEQ_EVENTS_ITER it;
+    seq_events_iter_init(seq, clip, 0, UINT32_MAX, SEQ_KINDS_ALL, &it);
+    for (const SEQ_EVENT *ev; (ev = seq_events_iter_next(&it));) {
+        const UNDO_NOTE *at =
+            bsearch(&ev->id, like, count, sizeof(UNDO_NOTE), note_id_cmp);
+        if (at)
+            fn(arg, (size_t)(at - like), ev);
+    }
+}
+
+static void note_take(void *arg, size_t at, const SEQ_EVENT *ev) {
+    ((UNDO_NOTE *)arg)[at] = note_image(ev);
+}
+
+static void note_held(void *arg, size_t at, const SEQ_EVENT *ev) {
+    (void)ev;
+    ((bool *)arg)[at] = true;
+}
+
+static void *notes_capture(void *user_data, const void *target,
+                           size_t target_size, const void *like,
+                           size_t like_size, size_t *out_size) {
+    const UNDO_MODULES *m = &((APP_UNDO *)user_data)->modules;
+    size_t count;
+    int clip = notes_clip(m, target, target_size);
+    if (clip < 0 || !notes_image_read(like, like_size, &count))
+        return NULL;
+    const UNDO_NOTE *want = like;
+    UNDO_NOTE *now = malloc(like_size);
+    if (!now)
+        return NULL;
+    for (size_t i = 0; i < count; i++)
+        now[i] = (UNDO_NOTE){.id = want[i].id};
+    notes_each(m->seq, clip, want, count, note_take, now);
+    *out_size = like_size;
+    return now;
+}
+
+// one batch: what the image lacks goes, what it has comes back with its id
+static bool notes_restore(void *user_data, const void *target,
+                          size_t target_size, const void *image, size_t size) {
+    const UNDO_MODULES *m = &((APP_UNDO *)user_data)->modules;
+    size_t count;
+    int clip = notes_clip(m, target, target_size);
+    if (clip < 0 || !notes_image_read(image, size, &count))
+        return false;
+    const UNDO_NOTE *want = image;
+    bool *held = calloc(count, sizeof(*held));
+    SEQ_EDIT *edits = malloc(sizeof(*edits) * count);
+    bool ok = false;
+    if (held && edits) {
+        notes_each(m->seq, clip, want, count, note_held, held);
+        size_t n = 0;
+        for (size_t i = 0; i < count; i++) {
+            if (want[i].present)
+                edits[n++] = (SEQ_EDIT){
+                    .op = held[i] ? SEQ_EDIT_SET : SEQ_EDIT_INSERT,
+                    .event = note_event(&want[i]),
+                };
+            else if (held[i])
+                edits[n++] = (SEQ_EDIT){.op = SEQ_EDIT_REMOVE,
+                                        .event = {.id = want[i].id}};
+        }
+        ok = n == 0 ||
+             seq_events_edit(m->seq, clip, edits, n, false) == SEQ_EVENTS_OK;
+    }
+    free(held);
+    free(edits);
+    return ok;
+}
+
+// both images' notes, the older's where both name one
+static void *notes_merge(void *user_data, const void *older,
+                         size_t older_size, const void *newer,
+                         size_t newer_size, size_t *out_size) {
+    (void)user_data;
+    size_t a_count;
+    size_t b_count;
+    if (!notes_image_read(older, older_size, &a_count) ||
+        !notes_image_read(newer, newer_size, &b_count) ||
+        a_count > SIZE_MAX / sizeof(UNDO_NOTE) - b_count)
+        return NULL;
+    const UNDO_NOTE *a = older;
+    const UNDO_NOTE *b = newer;
+    UNDO_NOTE *out = malloc(sizeof(UNDO_NOTE) * (a_count + b_count));
+    if (!out)
+        return NULL;
+    size_t i = 0;
+    size_t j = 0;
+    size_t n = 0;
+    while (i < a_count || j < b_count) {
+        if (j == b_count || (i < a_count && a[i].id <= b[j].id)) {
+            if (j < b_count && a[i].id == b[j].id)
+                j++;
+            out[n++] = a[i++];
+        } else {
+            out[n++] = b[j++];
+        }
+    }
+    if (n < a_count + b_count) {
+        UNDO_NOTE *fit = realloc(out, sizeof(UNDO_NOTE) * n);
+        if (fit)
+            out = fit;
+    }
+    *out_size = sizeof(UNDO_NOTE) * n;
+    return out;
+}
+
+static const HISTORY_KIND notes_kind = {
+    .capture = notes_capture,
+    .restore = notes_restore,
+    .merge = notes_merge,
+};
+
 APP_UNDO *app_undo_init(const UNDO_MODULES *modules, size_t budget) {
     if (!modules)
         return NULL;
@@ -327,14 +530,19 @@ void app_undo_clean(APP_UNDO *undo) {
     free(undo);
 }
 
-void app_undo_begin(APP_UNDO *undo, const char *label) {
+void app_undo_begin(APP_UNDO *undo, const char *label, bool join) {
     if (undo)
-        history_begin(undo->history, label);
+        history_begin(undo->history, label, join);
 }
 
 void app_undo_end(APP_UNDO *undo) {
     if (undo)
         history_end(undo->history);
+}
+
+void app_undo_cut(APP_UNDO *undo) {
+    if (undo)
+        history_cut(undo->history);
 }
 
 void app_undo_clear(APP_UNDO *undo) {
@@ -371,7 +579,7 @@ uint64_t app_undo_generation(const APP_UNDO *undo) {
 
 static void undo_record(APP_UNDO *undo, const HISTORY_KIND *kind,
                         const void *target, size_t size, const char *what) {
-    if (history_record(undo->history, kind, target, size) != 0)
+    if (history_record(undo->history, kind, target, size, NULL, 0) != 0)
         log_append_logfile("undo: %s could not be recorded\n", what);
 }
 
@@ -412,4 +620,27 @@ void app_undo_backend_link(APP_UNDO *undo, uint64_t key_a, uint64_t key_b) {
     LINK_PAIR pair = {key_a, key_b};
     if (undo)
         undo_record(undo, &backend_link_kind, &pair, sizeof(pair), "a link");
+}
+
+void app_undo_notes(APP_UNDO *undo, uint32_t clip_uid,
+                    const SEQ_TOUCHED *touched, size_t count) {
+    if (!undo || !touched || count == 0)
+        return;
+    UNDO_NOTE *image = count <= SIZE_MAX / sizeof(UNDO_NOTE)
+                           ? malloc(sizeof(UNDO_NOTE) * count)
+                           : NULL;
+    if (image) {
+        for (size_t i = 0; i < count; i++)
+            image[i] = touched[i].absent
+                           ? (UNDO_NOTE){.id = touched[i].was.id}
+                           : note_image(&touched[i].was);
+        UNDO_OWNER owner = {undo->modules.seq_clip_tag, clip_uid};
+        if (history_record(undo->history, &notes_kind, &owner, sizeof(owner),
+                           image, sizeof(UNDO_NOTE) * count) == 0) {
+            free(image);
+            return;
+        }
+    }
+    free(image);
+    log_append_logfile("undo: notes could not be recorded\n");
 }

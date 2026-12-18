@@ -13,8 +13,9 @@
 
 // The app's undo: a history and the kinds of its records. app_intrf.c brackets
 // each call from a UI through the root; app_data.c, before it changes
-// something, records the target. A restore calls the module functions an
-// action calls. [main-thread]
+// something, records the target - a clip's notes after, as the sequencer
+// reports them. A restore calls the module functions an action calls.
+// [main-thread]
 
 typedef struct _app_undo APP_UNDO;
 
@@ -52,9 +53,10 @@ typedef struct _undo_modules {
 APP_UNDO *app_undo_init(const UNDO_MODULES *modules, size_t budget);
 void app_undo_clean(APP_UNDO *undo);
 
-// see history_begin
-void app_undo_begin(APP_UNDO *undo, const char *label);
+// see history_begin, history_cut
+void app_undo_begin(APP_UNDO *undo, const char *label, bool join);
 void app_undo_end(APP_UNDO *undo);
+void app_undo_cut(APP_UNDO *undo);
 void app_undo_clear(APP_UNDO *undo);
 HistoryApply app_undo_apply(APP_UNDO *undo, bool redo);
 // there is a step to undo / redo
@@ -73,3 +75,7 @@ void app_undo_name(APP_UNDO *undo, UNDO_OWNER owner);
 // whether two graph ports / two backend ports are linked
 void app_undo_graph_link(APP_UNDO *undo, uint64_t key_a, uint64_t key_b);
 void app_undo_backend_link(APP_UNDO *undo, uint64_t key_a, uint64_t key_b);
+// what a change of a clip's notes touched, as seq_events_watch reports it -
+// after the change
+void app_undo_notes(APP_UNDO *undo, uint32_t clip_uid,
+                    const SEQ_TOUCHED *touched, size_t count);

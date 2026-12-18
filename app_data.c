@@ -776,6 +776,14 @@ static DataActionResult app_renamed(APP_INFO *app_data, int res,
     return DATA_ACTION_OK;
 }
 
+// a change of a clip's notes
+static void app_seq_edited(void *arg, int clip_id, const SEQ_TOUCHED *touched,
+                           size_t count) {
+    APP_INFO *app_data = arg;
+    app_undo_notes(app_data->undo, seq_clip_uid(app_data->seq, clip_id),
+                   touched, count);
+}
+
 // an undo renamed a track or a clip, as their Rename does
 static void app_undo_renamed(void *arg, UNDO_OWNER owner) {
     APP_INFO *app_data = arg;
@@ -1842,9 +1850,12 @@ static DataActionResult cx_clip_action_do(void *user_data, void *root_user_data,
         int res = 0;
         if (clip_record_on(seq_clip_play_state(seq, clip, NULL)))
             res = seq_clip_record_end(seq, clip);
-        else if (clip_armed(seq, clip))
+        else if (clip_armed(seq, clip)) {
             res = seq_clip_record(seq, clip);
-        else
+            // its takes do not join an earlier recording's step
+            if (res == 0)
+                app_undo_cut(app_undo_of(root_user_data));
+        } else
             return DATA_ACTION_ERR_NOT_ALLOWED;
         return res == 0 ? DATA_ACTION_OK : DATA_ACTION_ERR_DATA;
     }
@@ -1944,15 +1955,20 @@ static DataActionResult cx_clip_seq_edit(void *user_data, DataSeqEdit *edits,
     SEQ_EDIT *copy = malloc(sizeof(SEQ_EDIT) * count);
     if (!copy)
         return DATA_ACTION_ERR_DATA;
-    for (size_t i = 0; i < count; i++)
+    for (size_t i = 0; i < count; i++) {
         copy[i] = (SEQ_EDIT){
             .op = (SeqEditOp)edits[i].op,
             .event = seq_event_from_data(&edits[i].event),
         };
+        // a UI's INSERT gets a new id
+        if (copy[i].op == SEQ_EDIT_INSERT)
+            copy[i].event.id = 0;
+    }
     SeqEventsResult res = seq_events_edit(seq, clip, copy, count, true);
-    // the module writes back only an applied INSERT's id
-    for (size_t i = 0; i < count; i++)
-        edits[i].event.id = copy[i].event.id;
+    if (res == SEQ_EVENTS_OK)
+        for (size_t i = 0; i < count; i++)
+            if (copy[i].op == SEQ_EDIT_INSERT)
+                edits[i].event.id = copy[i].event.id;
     free(copy);
     return seq_events_result(res);
 }
@@ -2448,7 +2464,8 @@ static size_t root_action_list(void *user_data, void *root_user_data,
             .type = DATA_ACTION_UNDO,
             .label = app_undo_label(app_data->undo, false),
             .tooltip = "Take back the last change",
-            .enabled = app_undo_can(app_data->undo, false),
+            .enabled = app_undo_can(app_data->undo, false) &&
+                       !seq_recording(app_data->seq),
             .style = DATA_ACTION_STYLE_NORMAL,
         };
     if (n < cap)
@@ -2456,7 +2473,8 @@ static size_t root_action_list(void *user_data, void *root_user_data,
             .type = DATA_ACTION_REDO,
             .label = app_undo_label(app_data->undo, true),
             .tooltip = "Make the last change taken back again",
-            .enabled = app_undo_can(app_data->undo, true),
+            .enabled = app_undo_can(app_data->undo, true) &&
+                       !seq_recording(app_data->seq),
             .style = DATA_ACTION_STYLE_NORMAL,
         };
     return n;
@@ -2696,6 +2714,9 @@ static DataActionResult root_action_do(void *user_data, void *root_user_data,
         return DATA_ACTION_OK;
     }
     if (req->type == DATA_ACTION_UNDO || req->type == DATA_ACTION_REDO) {
+        // a recording's Replace would erase again the notes an undo puts back
+        if (seq_recording(app_data->seq))
+            return DATA_ACTION_ERR_NOT_ALLOWED;
         HistoryApply applied =
             app_undo_apply(app_data->undo, req->type == DATA_ACTION_REDO);
         if (applied == HISTORY_NONE)
@@ -2728,7 +2749,7 @@ static DataActionResult root_action_do(void *user_data, void *root_user_data,
 static void root_history_begin(void *user_data, const char *label) {
     APP_INFO *app_data = user_data;
     if (app_data)
-        app_undo_begin(app_data->undo, label);
+        app_undo_begin(app_data->undo, label, false);
 }
 static void root_history_end(void *user_data) {
     APP_INFO *app_data = user_data;
@@ -3181,6 +3202,7 @@ DataObject app_init(void) {
         clean_memory(app_data);
         return invalid;
     }
+    seq_events_watch(app_data->seq, app_seq_edited, app_data);
     // the first cycle already runs a plan with every node
     if (graph_plan_update(app_data->graph) != 0) {
         clean_memory(app_data);
@@ -3512,8 +3534,11 @@ void app_data_update(void *root_user_data) {
     app_wake_hwin_watch(app_data);
     app_audio_config_update(app_data);
     graph_compensation_set(app_data->graph, transport_pdc(app_data->transport));
-    // the tracks' clips as they are now, before a new track's node runs
+    // the tracks' clips as they are now, before a new track's node runs. What
+    // they recorded is one step while it stays on top
+    app_undo_begin(app_data->undo, "Record", true);
     seq_update(app_data->seq);
+    root_history_end(app_data);
     // publish what the contexts changed in the graph, free what the audio
     // thread no longer runs
     graph_plan_update(app_data->graph);

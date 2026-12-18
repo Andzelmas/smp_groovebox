@@ -319,6 +319,8 @@ struct _sequencer {
     // last saw
     uint32_t generation;
     uint32_t generation_polled;
+    SEQ_EDITED_FN edited;
+    void *edited_arg;
 };
 
 // never reset, so a uid is unique program-wide
@@ -1106,6 +1108,12 @@ static int id_at_cmp(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
+static int id_cmp(const void *a, const void *b) {
+    uint32_t x = *(const uint32_t *)a;
+    uint32_t y = *(const uint32_t *)b;
+    return (x > y) - (x < y);
+}
+
 static bool event_same(const SEQ_EVENT *a, const SEQ_EVENT *b) {
     return a->id == b->id && a->start == b->start && a->length == b->length &&
            a->kind == b->kind && a->number == b->number &&
@@ -1236,6 +1244,60 @@ static void notes_trim(SEQ_EVENT *work, size_t n) {
     }
 }
 
+// the ids own INSERTs keep: handed out before, none the clip's (index, its n
+// ids sorted), none twice
+static SeqEventsResult inserts_own_check(const SEQ_EDIT *edits, size_t count,
+                                         size_t own, const SEQ_ID_AT *index,
+                                         size_t n) {
+    if (own == 0)
+        return SEQ_EVENTS_OK;
+    uint32_t *ids = malloc(sizeof(uint32_t) * own);
+    if (!ids)
+        return SEQ_EVENTS_ERR_ALLOC;
+    size_t k = 0;
+    for (size_t i = 0; i < count; i++)
+        if (edits[i].op == SEQ_EDIT_INSERT && edits[i].event.id != 0)
+            ids[k++] = edits[i].event.id;
+    qsort(ids, k, sizeof(uint32_t), id_cmp);
+    SeqEventsResult res = SEQ_EVENTS_OK;
+    for (size_t i = 0; i < k; i++) {
+        SEQ_ID_AT key = {.id = ids[i]};
+        if (ids[i] > next_event_id || (i > 0 && ids[i] == ids[i - 1]) ||
+            (n > 0 &&
+             bsearch(&key, index, n, sizeof(SEQ_ID_AT), id_at_cmp))) {
+            res = SEQ_EVENTS_ERR_ID;
+            break;
+        }
+    }
+    free(ids);
+    return res;
+}
+
+// what before (n events, index its ids sorted) lost or changed on the way to
+// after (kept, index_after), and the ids after added, by id into out. Returns
+// how many
+static size_t events_touched(const SEQ_EVENT *before, const SEQ_ID_AT *index,
+                             size_t n, const SEQ_EVENT *after,
+                             const SEQ_ID_AT *index_after, size_t kept,
+                             SEQ_TOUCHED *out) {
+    size_t count = 0;
+    size_t i = 0;
+    size_t j = 0;
+    while (i < n || j < kept) {
+        if (j == kept || (i < n && index[i].id < index_after[j].id)) {
+            out[count++] = (SEQ_TOUCHED){.was = before[index[i++].at]};
+        } else if (i == n || index_after[j].id < index[i].id) {
+            out[count++] = (SEQ_TOUCHED){.was = {.id = index_after[j++].id},
+                                         .absent = true};
+        } else {
+            const SEQ_EVENT *was = &before[index[i++].at];
+            if (!event_same(was, &after[index_after[j++].at]))
+                out[count++] = (SEQ_TOUCHED){.was = *was};
+        }
+    }
+    return count;
+}
+
 SeqEventsResult seq_events_edit(SEQUENCER *seq, int clip_id, SEQ_EDIT *edits,
                                 size_t count, bool clamp_to_clip) {
     SEQ_CLIP *clip = clip_get(seq, clip_id);
@@ -1244,6 +1306,7 @@ SeqEventsResult seq_events_edit(SEQUENCER *seq, int clip_id, SEQ_EDIT *edits,
     if (count == 0)
         return SEQ_EVENTS_OK;
     size_t inserts = 0;
+    size_t own = 0;
     for (size_t i = 0; i < count; i++) {
         SeqEditOp op = edits[i].op;
         if (op != SEQ_EDIT_INSERT && op != SEQ_EDIT_REMOVE &&
@@ -1251,16 +1314,20 @@ SeqEventsResult seq_events_edit(SEQUENCER *seq, int clip_id, SEQ_EDIT *edits,
             return SEQ_EVENTS_ERR_INVALID;
         if (op != SEQ_EDIT_REMOVE && edits[i].event.kind != SEQ_EVENT_NOTE)
             return SEQ_EVENTS_ERR_INVALID;
-        if (op == SEQ_EDIT_INSERT)
+        if (op == SEQ_EDIT_INSERT) {
             inserts++;
+            own += edits[i].event.id != 0;
+        }
     }
     size_t n = clip->event_count;
-    if (inserts > UINT32_MAX - next_event_id ||
+    if (inserts - own > UINT32_MAX - next_event_id ||
         inserts > SIZE_MAX / sizeof(SEQ_EVENT) - n)
         return SEQ_EVENTS_ERR_ALLOC;
     SeqEventsResult res = SEQ_EVENTS_ERR_ALLOC;
     SEQ_EVENT *work = malloc(sizeof(SEQ_EVENT) * (n + inserts));
     SEQ_ID_AT *index = n > 0 ? malloc(sizeof(SEQ_ID_AT) * n) : NULL;
+    SEQ_ID_AT *index_after = NULL;
+    SEQ_TOUCHED *touched = NULL;
     if (!work || (n > 0 && !index))
         goto fail;
     if (n > 0) {
@@ -1268,6 +1335,11 @@ SeqEventsResult seq_events_edit(SEQUENCER *seq, int clip_id, SEQ_EDIT *edits,
         for (size_t i = 0; i < n; i++)
             index[i] = (SEQ_ID_AT){.id = work[i].id, .at = i};
         qsort(index, n, sizeof(SEQ_ID_AT), id_at_cmp);
+    }
+    SeqEventsResult own_res = inserts_own_check(edits, count, own, index, n);
+    if (own_res != SEQ_EVENTS_OK) {
+        res = own_res;
+        goto fail;
     }
 
     // unclamped, start + length still fits
@@ -1277,7 +1349,8 @@ SeqEventsResult seq_events_edit(SEQUENCER *seq, int clip_id, SEQ_EDIT *edits,
     for (size_t i = 0; i < count; i++) {
         SEQ_EVENT ev = edits[i].event;
         if (edits[i].op == SEQ_EDIT_INSERT) {
-            ev.id = ++next_id;
+            if (ev.id == 0)
+                ev.id = ++next_id;
             note_clamp(&ev, NULL, ticks);
             work[used++] = ev;
             continue;
@@ -1306,15 +1379,32 @@ SeqEventsResult seq_events_edit(SEQUENCER *seq, int clip_id, SEQ_EDIT *edits,
             span = event_span(&work[kept]);
         kept++;
     }
-    free(index);
 
     bool same = kept == n;
     for (size_t i = 0; same && i < n; i++)
         same = event_same(&work[i], &clip->events[i]);
     if (same) {
         free(work);
+        free(index);
         return SEQ_EVENTS_OK;
     }
+    size_t touched_count = 0;
+    if (seq->edited) {
+        index_after = kept > 0 ? malloc(sizeof(SEQ_ID_AT) * kept) : NULL;
+        touched = malloc(sizeof(SEQ_TOUCHED) * (n + kept));
+        if ((kept > 0 && !index_after) || !touched) {
+            res = SEQ_EVENTS_ERR_ALLOC;
+            goto fail;
+        }
+        for (size_t i = 0; i < kept; i++)
+            index_after[i] = (SEQ_ID_AT){.id = work[i].id, .at = i};
+        if (kept > 0)
+            qsort(index_after, kept, sizeof(SEQ_ID_AT), id_at_cmp);
+        touched_count = events_touched(clip->events, index, n, work,
+                                       index_after, kept, touched);
+    }
+    free(index);
+    free(index_after);
     free(clip->events);
     if (kept == 0) {
         free(work);
@@ -1325,12 +1415,17 @@ SeqEventsResult seq_events_edit(SEQUENCER *seq, int clip_id, SEQ_EDIT *edits,
     clip->event_span = span;
     clip->events_generation++;
     for (size_t i = 0; i < count; i++)
-        if (edits[i].op == SEQ_EDIT_INSERT)
+        if (edits[i].op == SEQ_EDIT_INSERT && edits[i].event.id == 0)
             edits[i].event.id = ++next_event_id;
+    if (seq->edited)
+        seq->edited(seq->edited_arg, clip_id, touched, touched_count);
+    free(touched);
     return SEQ_EVENTS_OK;
 fail:
     free(work);
     free(index);
+    free(index_after);
+    free(touched);
     return res;
 }
 
@@ -1450,14 +1545,18 @@ SeqEventsResult seq_events_clear(SEQUENCER *seq, int clip_id) {
     SEQ_CLIP *clip = clip_get(seq, clip_id);
     if (!clip)
         return SEQ_EVENTS_ERR_INVALID;
-    if (clip->event_count == 0)
+    size_t count = clip->event_count;
+    if (count == 0)
         return SEQ_EVENTS_OK;
-    free(clip->events);
-    clip->events = NULL;
-    clip->event_count = 0;
-    clip->event_span = 0;
-    clip->events_generation++;
-    return SEQ_EVENTS_OK;
+    SEQ_EDIT *edits = malloc(sizeof(SEQ_EDIT) * count);
+    if (!edits)
+        return SEQ_EVENTS_ERR_ALLOC;
+    for (size_t i = 0; i < count; i++)
+        edits[i] = (SEQ_EDIT){.op = SEQ_EDIT_REMOVE,
+                              .event = {.id = clip->events[i].id}};
+    SeqEventsResult res = seq_events_edit(seq, clip_id, edits, count, false);
+    free(edits);
+    return res;
 }
 
 // the notes that sound inside the clip as it is now. NULL on failure
@@ -2266,12 +2365,6 @@ static bool takes_drain(SEQ_TRACK_RT *rt) {
     }
 }
 
-static int id_cmp(const void *a, const void *b) {
-    uint32_t x = *(const uint32_t *)a;
-    uint32_t y = *(const uint32_t *)b;
-    return (x > y) - (x < y);
-}
-
 // the ids of the clip's notes the ERASE takes name, into ids when it is not
 // NULL. Returns how many, one counted as often as it is named
 static size_t takes_erased(const SEQ_CLIP *clip, const SEQ_TAKE *takes,
@@ -2369,14 +2462,10 @@ static int track_takes(SEQUENCER *seq, SEQ_TRACK *track) {
     return ret;
 }
 
-int seq_update(SEQUENCER *seq) {
-    if (!seq)
-        return -1;
+// compiles the clips whose events or length changed and hands each track's
+// process its clips. -1 when an allocation failed
+static int clips_publish(SEQUENCER *seq) {
     int ret = 0;
-    for (unsigned int i = 0; i < seq->tracks.count; i++)
-        if (track_takes(seq, (SEQ_TRACK *)store_ordered(&seq->tracks, i)) !=
-            0)
-            ret = -1;
     for (unsigned int i = 0; i < seq->clips.count; i++) {
         SEQ_CLIP *clip = (SEQ_CLIP *)store_ordered(&seq->clips, i);
         if (!clip_stale(clip))
@@ -2401,13 +2490,27 @@ int seq_update(SEQUENCER *seq) {
     return ret;
 }
 
+int seq_update(SEQUENCER *seq) {
+    if (!seq)
+        return -1;
+    int ret = 0;
+    for (unsigned int i = 0; i < seq->tracks.count; i++)
+        if (track_takes(seq, (SEQ_TRACK *)store_ordered(&seq->tracks, i)) !=
+            0)
+            ret = -1;
+    if (clips_publish(seq) != 0)
+        ret = -1;
+    return ret;
+}
+
 // the request once the clip is in its track's plan
 static int clip_request(SEQUENCER *seq, int clip_id, SEQ_REQ req) {
     SEQ_CLIP *clip = clip_get(seq, clip_id);
     if (!clip)
         return -1;
     SEQ_TRACK *track = clip_track(seq, clip);
-    seq_update(seq);
+    // the takes wait for seq_update
+    clips_publish(seq);
     // [main-thread] publishes the plans
     if (!track_plan_find(atomic_load(&track->rt->plan), clip->item.uid))
         return -1;
@@ -2435,6 +2538,26 @@ int seq_clip_record_end(SEQUENCER *seq, int clip_id) {
 int seq_track_stop(SEQUENCER *seq, int track_id) {
     SEQ_TRACK *track = track_get(seq, track_id);
     return track ? track_request(track, (SEQ_REQ){.kind = SEQ_REQ_STOP}) : -1;
+}
+
+void seq_events_watch(SEQUENCER *seq, SEQ_EDITED_FN fn, void *arg) {
+    if (!seq)
+        return;
+    seq->edited = fn;
+    seq->edited_arg = arg;
+}
+
+bool seq_recording(SEQUENCER *seq) {
+    if (!seq)
+        return false;
+    for (unsigned int i = 0; i < seq->tracks.count; i++) {
+        SEQ_TRACK_RT *rt = ((SEQ_TRACK *)store_ordered(&seq->tracks, i))->rt;
+        SEQ_PLAY play = track_play(rt);
+        if (play.rec_uid != 0 || (play.done != rt->reqs_sent &&
+                                  rt->req_last.kind == SEQ_REQ_RECORD))
+            return true;
+    }
+    return false;
 }
 
 void seq_drops_take(SEQUENCER *seq, SEQ_DROPS_FN fn, void *arg) {

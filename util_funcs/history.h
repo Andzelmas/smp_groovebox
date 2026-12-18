@@ -17,15 +17,22 @@ typedef struct _history HISTORY;
 // what a record is about. A target is bytes, told apart byte for byte - zero
 // its padding. The functions get the history's user_data
 typedef struct _history_kind {
-    // malloc'ed image of what target holds now, *out_size > 0. NULL when the
-    // target is gone or on failure
+    // malloc'ed image of what target holds now, *out_size > 0. like: the
+    // record's image it is compared with or replaces, NULL when target is
+    // recorded - a kind whose image says what it covers reads that there.
+    // NULL when the target is gone or on failure
     void *(*capture)(void *user_data, const void *target, size_t target_size,
-                     size_t *out_size);
+                     const void *like, size_t like_size, size_t *out_size);
     // make target hold image. false when it is gone or refuses it
     bool (*restore)(void *user_data, const void *target, size_t target_size,
                     const void *image, size_t size);
+    // optional: an older and a newer image of one target as one malloc'ed
+    // image, the older's part where both hold one. NULL on failure. Without
+    // it the newer is dropped
+    void *(*merge)(void *user_data, const void *older, size_t older_size,
+                   const void *newer, size_t newer_size, size_t *out_size);
     // a changed record whose target the top step already holds merges into
-    // it, the older image stays: a knob turn is one step
+    // it: a knob turn is one step
     bool coalesce;
 } HISTORY_KIND;
 
@@ -43,15 +50,23 @@ void history_clean(HISTORY *history);
 // begin / end nest, the outermost pair makes one step named by its label. At
 // its end a record whose target holds its image again is dropped, a
 // coalescing one merges into the top step, an empty step is dropped. A change
-// drops the redo stack
-void history_begin(HISTORY *history, const char *label);
+// drops the redo stack. join (the outermost's): the step goes into the top
+// step when that one joined so too, under the same label, and nothing changed
+// the history since - its records merge into those of their targets, the
+// others are added
+void history_begin(HISTORY *history, const char *label, bool join);
 void history_end(HISTORY *history);
+// the next step does not join the top one
+void history_cut(HISTORY *history);
 
-// the open step takes target's image, call it before changing target.
-// Ignored outside a step, while applying, or when the open step holds target.
-// -1 when the image could not be taken
+// the open step takes target's image: image (copied) when it is not NULL,
+// what target held before the change; else it is captured - call it before
+// the change then. When the open step holds target already, kind->merge
+// merges the two, else this one is dropped. Ignored outside a step or while
+// applying. -1 when the image could not be taken or merged
 int history_record(HISTORY *history, const HISTORY_KIND *kind,
-                   const void *target, size_t target_size);
+                   const void *target, size_t target_size, const void *image,
+                   size_t image_size);
 
 HistoryApply history_undo(HISTORY *history);
 HistoryApply history_redo(HISTORY *history);

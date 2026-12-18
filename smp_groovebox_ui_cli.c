@@ -212,25 +212,35 @@ static void helper_list_render(UI_NAV_LIST_ROWS *rows, const char *header,
         printf("\n%s\n\n", status);
 }
 
+// a long label is cut, never the tail
+static void helper_label_tail(char *msg, size_t cap, const char *label, const char *tail) {
+    size_t tail_len = strlen(tail);
+    int shown = cap > tail_len ? (int)(cap - tail_len - 1) : 0;
+    snprintf(msg, cap, "%.*s%s", shown, label, tail);
+}
+
 static void helper_action_result_msg(DataActionResult result, const char *label,
                                      char *msg, size_t msg_cap) {
+    const char *tail = NULL;
     switch (result) {
     case DATA_ACTION_OK:
-        snprintf(msg, msg_cap, "%s: done.", label);
+        tail = ": done.";
         break;
     case DATA_ACTION_ERR_INVALID:
-        snprintf(msg, msg_cap, "%s: invalid request.", label);
+        tail = ": invalid request.";
         break;
     case DATA_ACTION_ERR_NOT_ALLOWED:
-        snprintf(msg, msg_cap, "%s: not allowed right now.", label);
+        tail = ": not allowed right now.";
         break;
     case DATA_ACTION_ERR_STALE:
-        snprintf(msg, msg_cap, "%s: choice no longer valid, try again.", label);
+        tail = ": choice no longer valid, try again.";
         break;
     case DATA_ACTION_ERR_DATA:
-        snprintf(msg, msg_cap, "%s: rejected (could not load or apply).", label);
+        tail = ": rejected (could not load or apply).";
         break;
     }
+    if (tail)
+        helper_label_tail(msg, msg_cap, label, tail);
 }
 
 static const char *helper_action_label(const DataAction *action) {
@@ -241,14 +251,15 @@ static const char *helper_action_label(const DataAction *action) {
 static void helper_history_key(UI_LAYER *ui_layer, bool redo, char *msg, size_t cap) {
     char label[160];
     DataActionResult result = ui_nav_history_run(ui_layer, redo, label, sizeof(label));
-    if (result == DATA_ACTION_ERR_NOT_ALLOWED)
+    // a label naming a step: there is one, it is off for now
+    bool step = label[0] && strcmp(label, redo ? "Redo" : "Undo") != 0;
+    if (result == DATA_ACTION_ERR_NOT_ALLOWED && step)
+        helper_label_tail(msg, cap, label, ": not now.");
+    else if (result == DATA_ACTION_ERR_NOT_ALLOWED)
         snprintf(msg, cap, "Nothing to %s.", redo ? "redo" : "undo");
-    else if (result == DATA_ACTION_ERR_STALE) {
-        // a long label is cut, never what happened
-        static const char gone[] = ": what is gone could not be restored.";
-        int shown = cap > sizeof(gone) ? (int)(cap - sizeof(gone)) : 0;
-        snprintf(msg, cap, "%.*s%s", shown, label, gone);
-    } else
+    else if (result == DATA_ACTION_ERR_STALE)
+        helper_label_tail(msg, cap, label, ": what is gone could not be restored.");
+    else
         helper_action_result_msg(result, label, msg, cap);
 }
 

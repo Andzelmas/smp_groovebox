@@ -84,18 +84,27 @@ typedef enum {
     SEQ_EDIT_SET,
 } SeqEditOp;
 
-// INSERT: a new event, its id ignored and written back. REMOVE: the event
-// with event.id. SET: event replaces every field of the one with its id
+// INSERT: a new event, written back with its id - a new one for id 0, else
+// its own: one handed out before that the clip does not have. REMOVE: the
+// event with event.id. SET: event replaces every field of the one with its id
 typedef struct {
     SeqEditOp op;
     SEQ_EVENT event;
 } SEQ_EDIT;
 
+// an event a change touched, as it was before: absent when the change added
+// it (was.id is its id either way)
+typedef struct {
+    SEQ_EVENT was;
+    bool absent;
+} SEQ_TOUCHED;
+
 typedef enum {
     SEQ_EVENTS_OK = 0,
     // no clip, or a kind or op not accepted
     SEQ_EVENTS_ERR_INVALID = -1,
-    // an id the clip does not have, or this call removed
+    // an id the clip does not have, or this call removed; an INSERT's id not
+    // handed out yet, the clip's or another INSERT's
     SEQ_EVENTS_ERR_ID = -2,
     // a failed allocation, or the event ids ran out
     SEQ_EVENTS_ERR_ALLOC = -3,
@@ -127,6 +136,11 @@ typedef struct {
 typedef void (*SEQ_DROPS_FN)(void *arg, int track_id, uint32_t takes,
                              uint32_t echoed);
 
+// the clip's events changed - it holds the change already. touched: every
+// event the change touched, sorted by id
+typedef void (*SEQ_EDITED_FN)(void *arg, int clip_id,
+                              const SEQ_TOUCHED *touched, size_t count);
+
 // a track's node goes on graph, owned by (track_tag, the track's uid), and
 // follows transport. NULL on failure
 SEQUENCER *seq_init(GRAPH *graph, TRANSPORT *transport, uint64_t track_tag);
@@ -147,6 +161,11 @@ bool seq_changed(SEQUENCER *seq);
 int seq_update(SEQUENCER *seq);
 // fn gets each track that lost something since the last call
 void seq_drops_take(SEQUENCER *seq, SEQ_DROPS_FN fn, void *arg);
+// fn gets every change of a clip's events: edits, recording's takes; NULL
+// for none
+void seq_events_watch(SEQUENCER *seq, SEQ_EDITED_FN fn, void *arg);
+// a track records, or has a recording queued
+bool seq_recording(SEQUENCER *seq);
 
 // a new track at the end, "Track_N" for N = num, or the lowest N no track has
 // when num is 0 or taken, with its node, a MIDI out and a MIDI in. Its params:
@@ -197,8 +216,9 @@ uint32_t seq_clip_duplicate(SEQUENCER *seq, int clip_id);
 // -1 on error
 int seq_clip_remove(SEQUENCER *seq, int clip_id);
 // queues the clip's launch for its track's process, as seq_track_stop: the
-// boundary becomes the clip's anchor, its tick 0. Runs seq_update first, so
-// the process has the clip. -1 also when it could not be handed over
+// boundary becomes the clip's anchor, its tick 0. Hands the processes their
+// clips first as seq_update does, the takes aside, so the process has the
+// clip. -1 also when it could not be handed over
 int seq_clip_launch(SEQUENCER *seq, int clip_id);
 // queues the clip's recording, as seq_clip_launch: at the boundary a clip
 // that does not play starts there recording, the playing one records from
@@ -256,8 +276,8 @@ size_t seq_events_query(SEQUENCER *seq, int clip_id, uint32_t from,
 // are clamped to their ranges. clamp_to_clip: an INSERT's start and length to the
 // clip's ticks, a SET's only where it changes them; without it they stay past
 // the end. Either way start + length stays within 32 bits, a kept length cut
-// to fit. SEQ_EVENTS_OK sets each INSERT's event.id; on an error nothing
-// changed
+// to fit. SEQ_EVENTS_OK gives each INSERT of id 0 its new id; on an error
+// nothing changed
 SeqEventsResult seq_events_edit(SEQUENCER *seq, int clip_id, SEQ_EDIT *edits,
                                 size_t count, bool clamp_to_clip);
 // moves when an edit changed the clip's events. 0 on error, as for a new clip

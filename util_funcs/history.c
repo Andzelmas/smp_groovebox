@@ -33,6 +33,9 @@ struct _history {
     HISTORY_STACK undo;
     HISTORY_STACK redo;
     HISTORY_STEP open;
+    bool open_join;
+    // the top undo step while a joining step may go into it, else NULL
+    HISTORY_STEP *join_top;
     unsigned int depth;
     bool applying;
     uint64_t generation;
@@ -64,15 +67,46 @@ static size_t step_bytes(const HISTORY_STEP *step) {
     return bytes;
 }
 
-static bool step_holds(const HISTORY_STEP *step, const HISTORY_KIND *kind,
-                       const void *target, size_t target_size) {
+static HISTORY_RECORD *step_find(const HISTORY_STEP *step,
+                                 const HISTORY_KIND *kind, const void *target,
+                                 size_t target_size) {
     for (size_t i = 0; i < step->count; i++) {
-        const HISTORY_RECORD *record = &step->records[i];
+        HISTORY_RECORD *record = &step->records[i];
         if (record->kind == kind && record->target_size == target_size &&
             memcmp(record->target, target, target_size) == 0)
-            return true;
+            return record;
     }
-    return false;
+    return NULL;
+}
+
+// room for one more record
+static bool step_reserve(HISTORY_STEP *step) {
+    if (step->count < step->cap)
+        return true;
+    size_t cap = step->cap ? step->cap * 2 : 4;
+    HISTORY_RECORD *records = realloc(step->records, cap * sizeof(*records));
+    if (!records)
+        return false;
+    step->records = records;
+    step->cap = cap;
+    return true;
+}
+
+// held's image merged with image, held's kept on failure
+static bool record_merge(HISTORY *history, HISTORY_RECORD *held,
+                         const void *image, size_t size) {
+    size_t merged_size = 0;
+    void *merged = held->kind->merge(history->user_data, held->image,
+                                     held->image_size, image, size,
+                                     &merged_size);
+    if (!merged || merged_size == 0) {
+        free(merged);
+        return false;
+    }
+    free(held->image);
+    held->image = merged;
+    held->image_size = merged_size;
+    return true;
 }
 
 static HISTORY_STEP *stack_top(const HISTORY_STACK *stack) {
@@ -81,6 +115,8 @@ static HISTORY_STEP *stack_top(const HISTORY_STACK *stack) {
 
 static void stack_drop_oldest(HISTORY *history, HISTORY_STACK *stack) {
     HISTORY_STEP *step = stack->steps[0];
+    if (step == history->join_top)
+        history->join_top = NULL;
     history->bytes -= step->bytes;
     step_free(step);
     stack->count--;
@@ -94,6 +130,22 @@ static void stack_clear(HISTORY *history, HISTORY_STACK *stack) {
         step_free(stack->steps[i]);
     }
     stack->count = 0;
+}
+
+// the oldest steps go while both stacks weigh more than the budget. true
+// when one went
+static bool history_fit(HISTORY *history) {
+    bool dropped = false;
+    while (history->bytes > history->budget) {
+        if (history->undo.count > 0)
+            stack_drop_oldest(history, &history->undo);
+        else if (history->redo.count > 0)
+            stack_drop_oldest(history, &history->redo);
+        else
+            break;
+        dropped = true;
+    }
+    return dropped;
 }
 
 // step goes on top of stack, then the oldest steps over the budget go. On
@@ -113,14 +165,7 @@ static void history_push(HISTORY *history, HISTORY_STACK *stack,
     step->bytes = step_bytes(step);
     stack->steps[stack->count++] = step;
     history->bytes += step->bytes;
-    while (history->bytes > history->budget) {
-        if (history->undo.count > 0)
-            stack_drop_oldest(history, &history->undo);
-        else if (history->redo.count > 0)
-            stack_drop_oldest(history, &history->redo);
-        else
-            break;
-    }
+    history_fit(history);
 }
 
 HISTORY *history_init(size_t budget, void *user_data) {
@@ -141,26 +186,39 @@ void history_clean(HISTORY *history) {
     free(history);
 }
 
-void history_begin(HISTORY *history, const char *label) {
+void history_begin(HISTORY *history, const char *label, bool join) {
     if (!history || history->depth++ > 0)
         return;
     if (!label)
         label = "";
     str_utf8_copy(history->open.label, sizeof(history->open.label), label,
                   strlen(label));
+    history->open_join = join;
 }
 
-// the outermost end: what the open step keeps goes on the undo stack
+// a step's weight after its records changed
+static void step_reweigh(HISTORY *history, HISTORY_STEP *step) {
+    history->bytes -= step->bytes;
+    step->bytes = step_bytes(step);
+    history->bytes += step->bytes;
+}
+
+// the outermost end: what the open step keeps goes on the undo stack. A record
+// that cannot go into the top step stays in a step of its own
 static void history_commit(HISTORY *history) {
     HISTORY_STEP *open = &history->open;
-    const HISTORY_STEP *top = stack_top(&history->undo);
+    HISTORY_STEP *top = stack_top(&history->undo);
+    bool join = history->open_join && top && top == history->join_top &&
+                strcmp(top->label, open->label) == 0;
     bool changed = false;
+    bool into_top = false;
     size_t kept = 0;
     for (size_t i = 0; i < open->count; i++) {
         HISTORY_RECORD *record = &open->records[i];
         size_t size = 0;
-        void *now = record->kind->capture(history->user_data, record->target,
-                                          record->target_size, &size);
+        void *now = record->kind->capture(
+            history->user_data, record->target, record->target_size,
+            record->image, record->image_size, &size);
         bool same = now && size == record->image_size &&
                     memcmp(now, record->image, size) == 0;
         free(now);
@@ -169,34 +227,50 @@ static void history_commit(HISTORY *history) {
             continue;
         }
         changed = true;
-        if (record->kind->coalesce && top &&
-            step_holds(top, record->kind, record->target,
-                       record->target_size)) {
+        HISTORY_RECORD *held =
+            top && (join || record->kind->coalesce)
+                ? step_find(top, record->kind, record->target,
+                            record->target_size)
+                : NULL;
+        if (held && (!held->kind->merge ||
+                     record_merge(history, held, record->image,
+                                  record->image_size))) {
             record_free(record);
+            into_top = true;
+            continue;
+        }
+        if (!held && join && step_reserve(top)) {
+            top->records[top->count++] = *record;
+            into_top = true;
             continue;
         }
         open->records[kept++] = *record;
     }
     open->count = kept;
+    if (into_top)
+        step_reweigh(history, top);
     if (changed && history->redo.count > 0) {
         stack_clear(history, &history->redo);
         history->generation++;
     }
-    if (kept == 0) {
-        step_records_free(open);
-        return;
+    if (changed && !history->open_join)
+        history->join_top = NULL;
+    HISTORY_STEP *step = kept > 0 ? malloc(sizeof(*step)) : NULL;
+    if (step) {
+        *step = *open;
+        open->records = NULL;
+        open->count = 0;
+        open->cap = 0;
+        history_push(history, &history->undo, step);
+        history->join_top = history->open_join &&
+                                    stack_top(&history->undo) == step
+                                ? step
+                                : NULL;
+        history->generation++;
     }
-    HISTORY_STEP *step = malloc(sizeof(*step));
-    if (!step) {
-        step_records_free(open);
-        return;
-    }
-    *step = *open;
-    open->records = NULL;
-    open->count = 0;
-    open->cap = 0;
-    history_push(history, &history->undo, step);
-    history->generation++;
+    step_records_free(open);
+    if (history_fit(history))
+        history->generation++;
 }
 
 void history_end(HISTORY *history) {
@@ -205,36 +279,56 @@ void history_end(HISTORY *history) {
     history_commit(history);
 }
 
+void history_cut(HISTORY *history) {
+    if (history)
+        history->join_top = NULL;
+}
+
 int history_record(HISTORY *history, const HISTORY_KIND *kind,
-                   const void *target, size_t target_size) {
+                   const void *target, size_t target_size, const void *image,
+                   size_t image_size) {
     if (!history || !kind || !kind->capture || !kind->restore || !target ||
-        target_size == 0)
+        target_size == 0 || (image && image_size == 0))
         return -1;
-    if (history->depth == 0 || history->applying ||
-        step_holds(&history->open, kind, target, target_size))
+    if (history->depth == 0 || history->applying)
         return 0;
     HISTORY_STEP *open = &history->open;
-    if (open->count == open->cap) {
-        size_t cap = open->cap ? open->cap * 2 : 4;
-        HISTORY_RECORD *records =
-            realloc(open->records, cap * sizeof(*records));
-        if (!records)
+    HISTORY_RECORD *held = step_find(open, kind, target, target_size);
+    if (held && !kind->merge)
+        return 0;
+    void *taken = NULL;
+    if (!image) {
+        image_size = 0;
+        taken = kind->capture(history->user_data, target, target_size, NULL,
+                              0, &image_size);
+        if (!taken || image_size == 0) {
+            free(taken);
             return -1;
-        open->records = records;
-        open->cap = cap;
+        }
+        image = taken;
     }
-    HISTORY_RECORD record = {.kind = kind, .target_size = target_size};
-    record.target = malloc(target_size);
-    if (record.target) {
-        memcpy(record.target, target, target_size);
-        record.image = kind->capture(history->user_data, target, target_size,
-                                     &record.image_size);
+    if (held) {
+        bool merged = record_merge(history, held, image, image_size);
+        free(taken);
+        return merged ? 0 : -1;
     }
-    if (!record.image || record.image_size == 0) {
-        record_free(&record);
+    void *copy = taken;
+    if (!copy && (copy = malloc(image_size)))
+        memcpy(copy, image, image_size);
+    void *target_copy = malloc(target_size);
+    if (!copy || !target_copy || !step_reserve(open)) {
+        free(copy);
+        free(target_copy);
         return -1;
     }
-    open->records[open->count++] = record;
+    memcpy(target_copy, target, target_size);
+    open->records[open->count++] = (HISTORY_RECORD){
+        .kind = kind,
+        .target = target_copy,
+        .target_size = target_size,
+        .image = copy,
+        .image_size = image_size,
+    };
     return 0;
 }
 
@@ -246,6 +340,7 @@ static HistoryApply history_apply(HISTORY *history, bool redo) {
     if (from->count == 0 || history->open.count > 0 || history->applying)
         return HISTORY_NONE;
     HISTORY_STEP *step = from->steps[--from->count];
+    history->join_top = NULL;
     history->bytes -= step->bytes;
     history->generation++;
 
@@ -261,7 +356,8 @@ static HistoryApply history_apply(HISTORY *history, bool redo) {
         HISTORY_RECORD record = step->records[i];
         size_t size = 0;
         void *now = record.kind->capture(history->user_data, record.target,
-                                         record.target_size, &size);
+                                         record.target_size, record.image,
+                                         record.image_size, &size);
         if (!now || size == 0 ||
             !record.kind->restore(history->user_data, record.target,
                                   record.target_size, record.image,
@@ -307,6 +403,7 @@ void history_clear(HISTORY *history) {
     stack_clear(history, &history->undo);
     stack_clear(history, &history->redo);
     step_records_free(&history->open);
+    history->join_top = NULL;
     history->generation++;
 }
 
