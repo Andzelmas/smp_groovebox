@@ -16,7 +16,7 @@ However, the sequencer is generic and can be represented as a piano roll for exa
 
 A native Linux C engine that hosts CLAP and LV2 plugins.
 
-There is latency compensation, MIDI clock and transport sync, plugin GUI windows, presets and song files.
+There is latency compensation, Undo, MIDI clock and transport sync, plugin GUI windows, presets and song files.
 
 There is also a builtin synth - it is very minimalistic at this stage. It uses oscillator lookup table code by Nigel Redmon here https://www.earlevel.com/main/2012/05/25/a-wavetable-oscillator-the-code/
 
