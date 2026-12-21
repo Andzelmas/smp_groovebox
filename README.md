@@ -30,13 +30,12 @@ Right now this is still in early development.
 Code refactors will happen and can break your project code.
 
 To leave the "early development stage" the smp_groovebox needs:
-- Undo functionality
 - Automation to wrap up the sequencer
 - Recording capabilities
 - A library boundary - so using smp_groovebox public headers is safe and a refactor does not break a projects code. 
 - Control protocol (for communications over a socket)
 
-The code already separates the ui layer from everything else, though the Recorder, Sampler and Undo has to happen before the proper library migration.
+The code already separates the ui layer from everything else, though the Recorder, Sampler has to happen before the proper library migration.
 
 ## Installing
 
