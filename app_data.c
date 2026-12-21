@@ -1870,11 +1870,16 @@ static DataActionResult cx_clip_action_do(void *user_data, void *root_user_data,
         uint32_t uid = seq_clip_duplicate(seq, clip);
         if (uid == 0)
             return DATA_ACTION_ERR_DATA;
+        app_undo_existence(app_undo_of(root_user_data),
+                           (UNDO_OWNER){DATA_NS_SEQ_CLIP, uid}, true);
         if (out_new)
             *out_new = MAKE_ID(DATA_NS_SEQ_CLIP, uid);
         return DATA_ACTION_OK;
     }
     case DATA_ACTION_REMOVE:
+        app_undo_existence(
+            app_undo_of(root_user_data),
+            (UNDO_OWNER){DATA_NS_SEQ_CLIP, seq_clip_uid(seq, clip)}, false);
         return seq_clip_remove(seq, clip) == 0 ? DATA_ACTION_OK
                                                : DATA_ACTION_ERR_DATA;
     case DATA_ACTION_RENAME:
@@ -2093,9 +2098,13 @@ static DataActionResult cx_track_action_do(void *user_data,
         return app_param_config_reload(root_user_data,
                                        seq_track_params(seq, track),
                                        PARAM_CONFIG_KIND_SEQ_TRACK, "");
-    if (req->type == DATA_ACTION_REMOVE)
+    if (req->type == DATA_ACTION_REMOVE) {
+        app_undo_existence(
+            app_undo_of(root_user_data),
+            (UNDO_OWNER){DATA_NS_SEQ_TRACK, seq_track_uid(seq, track)}, false);
         return seq_track_remove(seq, track) == 0 ? DATA_ACTION_OK
                                                  : DATA_ACTION_ERR_DATA;
+    }
     if (req->type == DATA_ACTION_STOP)
         return seq_track_stop(seq, track) == 0 ? DATA_ACTION_OK
                                                : DATA_ACTION_ERR_DATA;
@@ -2115,9 +2124,11 @@ static DataActionResult cx_track_action_do(void *user_data,
     }
     if (req->type != DATA_ACTION_COMMAND || req->id != TRACK_ACTION_ADD_CLIP)
         return DATA_ACTION_ERR_INVALID;
-    uint32_t uid = seq_clip_add(seq, track, 0);
+    uint32_t uid = seq_clip_add(seq, track, 0, 0, SEQ_PLACE_END);
     if (uid == 0)
         return DATA_ACTION_ERR_DATA;
+    app_undo_existence(app_undo_of(root_user_data),
+                       (UNDO_OWNER){DATA_NS_SEQ_CLIP, uid}, true);
     if (out_new)
         *out_new = MAKE_ID(DATA_NS_SEQ_CLIP, uid);
     return DATA_ACTION_OK;
@@ -2177,14 +2188,15 @@ static DataActionResult sequencer_action_do(void *user_data,
                                             void *root_user_data,
                                             const DataActionReq *req,
                                             ContextId *out_new) {
-    (void)root_user_data;
     SEQUENCER *seq = (SEQUENCER *)user_data;
     if (!seq || !req || req->type != DATA_ACTION_COMMAND ||
         req->id != SEQ_ACTION_ADD_TRACK)
         return DATA_ACTION_ERR_INVALID;
-    uint32_t uid = seq_track_add(seq, 0);
+    uint32_t uid = seq_track_add(seq, 0, 0, SEQ_PLACE_END);
     if (uid == 0)
         return DATA_ACTION_ERR_DATA;
+    app_undo_existence(app_undo_of(root_user_data),
+                       (UNDO_OWNER){DATA_NS_SEQ_TRACK, uid}, true);
     if (out_new)
         *out_new = MAKE_ID(DATA_NS_SEQ_TRACK, uid);
     return DATA_ACTION_OK;
@@ -2857,6 +2869,21 @@ static void app_param_config_sync(APP_INFO *app_data, PRM_CONTAIN *container,
     app_param_config_create(app_data->param_config_dir, container, owner, path);
 }
 
+// an undo added owner back: its params get the param config as a new one's
+static void app_undo_restored(void *arg, UNDO_OWNER owner) {
+    APP_INFO *app_data = arg;
+    SEQUENCER *seq = app_data->seq;
+    uint32_t uid = (uint32_t)owner.uid;
+    if (owner.tag == DATA_NS_SEQ_TRACK)
+        app_param_config_sync(
+            app_data, seq_track_params(seq, seq_track_find_uid(seq, uid)),
+            PARAM_CONFIG_KIND_SEQ_TRACK, "", true);
+    else if (owner.tag == DATA_NS_SEQ_CLIP)
+        app_param_config_sync(app_data,
+                              seq_clip_params(seq, seq_clip_find_uid(seq, uid)),
+                              PARAM_CONFIG_KIND_SEQ_CLIP, "", true);
+}
+
 static bool app_param_config_on(APP_INFO *app_data) {
     return app_data && app_data->param_config_dir[0] != '\0';
 }
@@ -3195,6 +3222,7 @@ DataObject app_init(void) {
         .seq_track_tag = DATA_NS_SEQ_TRACK,
         .seq_clip_tag = DATA_NS_SEQ_CLIP,
         .renamed = app_undo_renamed,
+        .restored = app_undo_restored,
         .arg = app_data,
     };
     app_data->undo = app_undo_init(&undo_modules, APP_UNDO_BUDGET);

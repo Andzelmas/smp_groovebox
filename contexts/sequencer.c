@@ -300,7 +300,7 @@ typedef struct _seq_clip {
 } SEQ_CLIP;
 
 // one kind's items, NULL for an empty slot - a new item takes the first one.
-// order: the slots of the count live items, in add order. Only the arrays grow
+// order: the slots of the count live items in their order. Only the arrays grow
 typedef struct _seq_store {
     SEQ_ITEM **items;
     unsigned int slots;
@@ -349,8 +349,8 @@ static int store_grow(SEQ_STORE *store) {
     return 0;
 }
 
-// item's slot id, -1 on failure
-static int store_push(SEQ_STORE *store, SEQ_ITEM *item) {
+// item's slot id, -1 on failure. at: its index in the order, at most count
+static int store_push(SEQ_STORE *store, SEQ_ITEM *item, unsigned int at) {
     unsigned int slot = 0;
     if (store->count < store->slots) {
         while (store->items[slot])
@@ -361,7 +361,10 @@ static int store_push(SEQ_STORE *store, SEQ_ITEM *item) {
         slot = store->slots++;
     }
     store->items[slot] = item;
-    store->order[store->count++] = (int)slot;
+    memmove(&store->order[at + 1], &store->order[at],
+            sizeof(int) * (store->count - at));
+    store->order[at] = (int)slot;
+    store->count++;
     return (int)slot;
 }
 
@@ -389,6 +392,27 @@ static int store_find_uid(const SEQ_STORE *store, uint32_t uid) {
         if (store_ordered(store, i)->uid == uid)
             return store->order[i];
     return -1;
+}
+
+// a new item's uid: a new one for 0, else the given one when it was handed
+// out (next is the newest) and no item has it. 0 when refused
+static uint32_t store_uid_take(const SEQ_STORE *store, uint32_t *next,
+                               uint32_t uid) {
+    if (uid == 0)
+        return ++*next;
+    if (uid > *next || store_find_uid(store, uid) >= 0)
+        return 0;
+    return uid;
+}
+
+// the order index where the place-th item of parent_uid goes, the end past
+// its last
+static unsigned int store_place_at(const SEQ_STORE *store, uint32_t parent_uid,
+                                   unsigned int place) {
+    for (unsigned int i = 0; i < store->count; i++)
+        if (store_ordered(store, i)->parent_uid == parent_uid && place-- == 0)
+            return i;
+    return store->count;
 }
 
 static bool store_num_used(const SEQ_STORE *store, uint32_t parent_uid,
@@ -762,14 +786,17 @@ void seq_halt(SEQUENCER *seq) {
     }
 }
 
-uint32_t seq_track_add(SEQUENCER *seq, uint32_t num) {
+uint32_t seq_track_add(SEQUENCER *seq, uint32_t uid, uint32_t num,
+                       unsigned int place) {
     if (!seq)
+        return 0;
+    uid = store_uid_take(&seq->tracks, &next_track_uid, uid);
+    if (uid == 0)
         return 0;
     SEQ_TRACK *track = (SEQ_TRACK *)calloc(1, sizeof(SEQ_TRACK));
     if (!track)
         return 0;
-    item_init(&track->item, seq, &seq->tracks, 0, ++next_track_uid, num,
-              SEQ_TRACK_WORD);
+    item_init(&track->item, seq, &seq->tracks, 0, uid, num, SEQ_TRACK_WORD);
     track->rt = track_rt_new(seq->transport);
     if (track->rt && track_params_init(track) == 0)
         track->node = graph_node_add(seq->graph, seq->track_tag,
@@ -785,7 +812,8 @@ uint32_t seq_track_add(SEQUENCER *seq, uint32_t num) {
                               PORT_FLOW_INPUT, SEQ_TRACK_IN_NAME);
     }
     if (track->node && track->rt->out && track->rt->in)
-        track->item.self_id = store_push(&seq->tracks, &track->item);
+        track->item.self_id = store_push(
+            &seq->tracks, &track->item, store_place_at(&seq->tracks, 0, place));
     if (track->item.self_id < 0) {
         track_free(seq, track);
         return 0;
@@ -872,17 +900,23 @@ bool seq_track_resolve(void *handle, SEQUENCER **out_seq, int *out_track_id) {
     return item_resolve(handle, out_seq, out_track_id);
 }
 
-uint32_t seq_clip_add(SEQUENCER *seq, int track_id, uint32_t num) {
+uint32_t seq_clip_add(SEQUENCER *seq, int track_id, uint32_t uid, uint32_t num,
+                      unsigned int place) {
     SEQ_TRACK *track = track_get(seq, track_id);
     if (!track)
+        return 0;
+    uid = store_uid_take(&seq->clips, &next_clip_uid, uid);
+    if (uid == 0)
         return 0;
     SEQ_CLIP *clip = (SEQ_CLIP *)calloc(1, sizeof(SEQ_CLIP));
     if (!clip)
         return 0;
-    item_init(&clip->item, seq, &seq->clips, track->item.uid, ++next_clip_uid,
-              num, SEQ_CLIP_WORD);
+    item_init(&clip->item, seq, &seq->clips, track->item.uid, uid, num,
+              SEQ_CLIP_WORD);
     if (clip_params_init(clip) == 0)
-        clip->item.self_id = store_push(&seq->clips, &clip->item);
+        clip->item.self_id =
+            store_push(&seq->clips, &clip->item,
+                       store_place_at(&seq->clips, track->item.uid, place));
     if (clip->item.self_id < 0) {
         clip_free(clip);
         return 0;
@@ -905,8 +939,9 @@ uint32_t seq_clip_duplicate(SEQUENCER *seq, int clip_id) {
             return 0;
         memcpy(events, clip->events, sizeof(SEQ_EVENT) * n);
     }
-    uint32_t uid = seq_clip_add(
-        seq, store_find_uid(&seq->tracks, clip->item.parent_uid), 0);
+    uint32_t uid =
+        seq_clip_add(seq, store_find_uid(&seq->tracks, clip->item.parent_uid),
+                     0, 0, SEQ_PLACE_END);
     SEQ_CLIP *copy = clip_get(seq, seq_clip_find_uid(seq, uid));
     if (!copy) {
         free(events);

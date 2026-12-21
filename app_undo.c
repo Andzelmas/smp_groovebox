@@ -508,6 +508,406 @@ static const HISTORY_KIND notes_kind = {
     .merge = notes_merge,
 };
 
+// an image written field by field, so it has no padding
+typedef struct {
+    unsigned char *bytes;
+    size_t size;
+    size_t cap;
+    bool failed;
+} IMAGE_W;
+
+static void w_put(IMAGE_W *w, const void *src, size_t n) {
+    if (w->failed)
+        return;
+    if (n > w->cap - w->size) {
+        size_t cap = w->cap ? w->cap : 64;
+        while (n > cap - w->size && cap <= SIZE_MAX / 2)
+            cap *= 2;
+        unsigned char *grown =
+            n <= cap - w->size ? realloc(w->bytes, cap) : NULL;
+        if (!grown) {
+            w->failed = true;
+            return;
+        }
+        w->bytes = grown;
+        w->cap = cap;
+    }
+    memcpy(w->bytes + w->size, src, n);
+    w->size += n;
+}
+
+static void w_u8(IMAGE_W *w, uint8_t v) { w_put(w, &v, sizeof(v)); }
+static void w_u32(IMAGE_W *w, uint32_t v) { w_put(w, &v, sizeof(v)); }
+static void w_u64(IMAGE_W *w, uint64_t v) { w_put(w, &v, sizeof(v)); }
+static void w_str(IMAGE_W *w, const char *s) { w_put(w, s, strlen(s) + 1); }
+
+// room for a count w_count_set fills in once it is known: its offset
+static size_t w_count_at(IMAGE_W *w) {
+    size_t at = w->size;
+    w_u32(w, 0);
+    return at;
+}
+
+static void w_count_set(IMAGE_W *w, size_t at, uint32_t count) {
+    if (!w->failed)
+        memcpy(w->bytes + at, &count, sizeof(count));
+}
+
+// the image, NULL when a write failed
+static void *w_done(IMAGE_W *w, size_t *out_size) {
+    if (w->failed || w->size == 0) {
+        free(w->bytes);
+        return NULL;
+    }
+    unsigned char *fit = realloc(w->bytes, w->size);
+    *out_size = w->size;
+    return fit ? fit : w->bytes;
+}
+
+// reads an image, failed once a read went past it
+typedef struct {
+    const unsigned char *at;
+    size_t left;
+    bool failed;
+} IMAGE_R;
+
+static void r_get(IMAGE_R *r, void *dst, size_t n) {
+    if (r->failed || n > r->left) {
+        r->failed = true;
+        memset(dst, 0, n);
+        return;
+    }
+    memcpy(dst, r->at, n);
+    r->at += n;
+    r->left -= n;
+}
+
+static uint8_t r_u8(IMAGE_R *r) {
+    uint8_t v;
+    r_get(r, &v, sizeof(v));
+    return v;
+}
+
+static uint32_t r_u32(IMAGE_R *r) {
+    uint32_t v;
+    r_get(r, &v, sizeof(v));
+    return v;
+}
+
+static uint64_t r_u64(IMAGE_R *r) {
+    uint64_t v;
+    r_get(r, &v, sizeof(v));
+    return v;
+}
+
+// a string with its NUL, NULL past the image
+static const char *r_str(IMAGE_R *r) {
+    const unsigned char *nul = r->failed ? NULL : memchr(r->at, '\0', r->left);
+    if (!nul) {
+        r->failed = true;
+        return NULL;
+    }
+    const char *s = (const char *)r->at;
+    size_t n = (size_t)(nul - r->at) + 1;
+    r->at += n;
+    r->left -= n;
+    return s;
+}
+
+// EXISTENCE: target is the owner, a track or a clip. The image is a byte,
+// EXIST_ABSENT, or EXIST_PRESENT and the item:
+//   track: place, item, clip count and per clip its uid and item, edge
+//          count and per edge the key of the owner's port and of its peer
+//   clip:  its track's uid, place, item
+//   item:  num, named and the name when it is, the kept params' count and
+//          per param its key and raw value; a clip's notes count and notes
+// Counts, places, nums and uids are uint32_t
+enum { EXIST_ABSENT = 0, EXIST_PRESENT };
+
+static bool exist_target_read(const UNDO_MODULES *m, const void *target,
+                              size_t size, UNDO_OWNER *out) {
+    if (size != sizeof(*out))
+        return false;
+    memcpy(out, target, sizeof(*out));
+    return (out->tag == m->seq_track_tag || out->tag == m->seq_clip_tag) &&
+           out->uid != 0 && out->uid <= UINT32_MAX;
+}
+
+static void exist_params_write(IMAGE_W *w, PRM_CONTAIN *params) {
+    size_t at = w_count_at(w);
+    uint32_t count = 0;
+    unsigned int total = param_return_num_params(params, 0);
+    for (unsigned int i = 0; i < total; i++) {
+        if (!param_is_kept(params, (int)i))
+            continue;
+        PARAM_T value = param_get_raw_value(params, (int)i);
+        w_str(w, param_get_key(params, (int)i));
+        w_put(w, &value, sizeof(value));
+        count++;
+    }
+    w_count_set(w, at, count);
+}
+
+// false on a failed set or a bad image
+static bool exist_params_read(IMAGE_R *r, PRM_CONTAIN *params) {
+    uint32_t count = r_u32(r);
+    for (uint32_t i = 0; i < count && !r->failed; i++) {
+        const char *key = r_str(r);
+        PARAM_T value;
+        r_get(r, &value, sizeof(value));
+        int val_id = r->failed ? -1 : param_find_key(params, key);
+        if (val_id >= 0 && param_set_value(params, val_id, value, NULL,
+                                           Operation_SetValue) != 0)
+            return false;
+    }
+    return !r->failed;
+}
+
+static void exist_item_write(IMAGE_W *w, uint32_t num, bool named,
+                             const char *name, PRM_CONTAIN *params) {
+    w_u32(w, num);
+    w_u8(w, named ? 1 : 0);
+    if (named)
+        w_str(w, name);
+    exist_params_write(w, params);
+}
+
+typedef struct {
+    uint32_t num;
+    // NULL for the default name
+    const char *name;
+} EXIST_ITEM;
+
+static EXIST_ITEM exist_item_read(IMAGE_R *r) {
+    EXIST_ITEM item = {.num = r_u32(r)};
+    uint8_t named = r_u8(r);
+    if (named > 1)
+        r->failed = true;
+    else if (named)
+        item.name = r_str(r);
+    return item;
+}
+
+static void exist_clip_write(IMAGE_W *w, SEQUENCER *seq, int clip) {
+    exist_item_write(w, seq_clip_num(seq, clip), seq_clip_named(seq, clip),
+                     seq_clip_name(seq, clip), seq_clip_params(seq, clip));
+    size_t at = w_count_at(w);
+    uint32_t count = 0;
+    SEQ_EVENTS_ITER it;
+    seq_events_iter_init(seq, clip, 0, UINT32_MAX, SEQ_KINDS_ALL, &it);
+    for (const SEQ_EVENT *ev; (ev = seq_events_iter_next(&it)); count++) {
+        UNDO_NOTE note = note_image(ev);
+        w_put(w, &note, sizeof(note));
+    }
+    w_count_set(w, at, count);
+}
+
+// the notes back with their ids. false on failure or a bad image
+static bool exist_notes_read(IMAGE_R *r, SEQUENCER *seq, int clip) {
+    uint32_t count = r_u32(r);
+    if (r->failed || count > r->left / sizeof(UNDO_NOTE)) {
+        r->failed = true;
+        return false;
+    }
+    if (count == 0)
+        return true;
+    SEQ_EDIT *edits = malloc(sizeof(*edits) * count);
+    if (!edits)
+        return false;
+    for (uint32_t i = 0; i < count; i++) {
+        UNDO_NOTE note;
+        r_get(r, &note, sizeof(note));
+        if (note.id == 0 || note.present != 1)
+            r->failed = true;
+        edits[i] =
+            (SEQ_EDIT){.op = SEQ_EDIT_INSERT, .event = note_event(&note)};
+    }
+    bool ok = !r->failed &&
+              seq_events_edit(seq, clip, edits, count, false) == SEQ_EVENTS_OK;
+    free(edits);
+    return ok;
+}
+
+// a clip of the image back with uid at place among the track's. Its clip_id,
+// -1 on failure - nothing added then
+static int exist_clip_read(IMAGE_R *r, SEQUENCER *seq, int track, uint32_t uid,
+                           unsigned int place) {
+    EXIST_ITEM item = exist_item_read(r);
+    if (r->failed || uid == 0 ||
+        seq_clip_add(seq, track, uid, item.num, place) != uid)
+        return -1;
+    int clip = seq_clip_find_uid(seq, uid);
+    if ((item.name && seq_clip_rename(seq, clip, item.name) != 0) ||
+        !exist_params_read(r, seq_clip_params(seq, clip)) ||
+        !exist_notes_read(r, seq, clip)) {
+        seq_clip_remove(seq, clip);
+        return -1;
+    }
+    return clip;
+}
+
+static unsigned int track_place(SEQUENCER *seq, int track) {
+    unsigned int place = 0;
+    for (int at; (at = seq_track_at(seq, place)) >= 0 && at != track;)
+        place++;
+    return place;
+}
+
+static unsigned int clip_place(SEQUENCER *seq, int track, int clip) {
+    unsigned int place = 0;
+    for (int at; (at = seq_clip_at(seq, track, place)) >= 0 && at != clip;)
+        place++;
+    return place;
+}
+
+static void exist_track_write(IMAGE_W *w, const UNDO_MODULES *m, int track) {
+    SEQUENCER *seq = m->seq;
+    uint32_t uid = seq_track_uid(seq, track);
+    w_u32(w, track_place(seq, track));
+    exist_item_write(w, seq_track_num(seq, track), seq_track_named(seq, track),
+                     seq_track_name(seq, track), seq_track_params(seq, track));
+    unsigned int clips = seq_clip_count(seq, track);
+    w_u32(w, clips);
+    for (unsigned int i = 0; i < clips; i++) {
+        int clip = seq_clip_at(seq, track, i);
+        w_u32(w, seq_clip_uid(seq, clip));
+        exist_clip_write(w, seq, clip);
+    }
+    size_t at = w_count_at(w);
+    uint32_t count = 0;
+    GraphPortInfo port;
+    GraphPortInfo peer;
+    for (size_t i = 0; graph_port_at(m->graph, GRAPH_PORT_LIST_ALL, i, &port);
+         i++) {
+        if (port.owner_tag != m->seq_track_tag || port.owner_uid != uid)
+            continue;
+        for (size_t c = 0;
+             graph_port_connection_at(m->graph, port.key, c, &peer); c++) {
+            w_u64(w, port.key);
+            w_u64(w, peer.key);
+            count++;
+        }
+    }
+    w_count_set(w, at, count);
+}
+
+static void exist_restored(const UNDO_MODULES *m, uint64_t tag, uint32_t uid) {
+    if (m->restored)
+        m->restored(m->arg, (UNDO_OWNER){tag, uid});
+}
+
+// the track of the image back with uid, its clips and its edges - one that
+// can not be connected is skipped. false on failure, nothing added then
+static bool exist_track_read(IMAGE_R *r, const UNDO_MODULES *m, uint32_t uid) {
+    SEQUENCER *seq = m->seq;
+    unsigned int place = r_u32(r);
+    EXIST_ITEM item = exist_item_read(r);
+    if (r->failed || seq_track_add(seq, uid, item.num, place) != uid)
+        return false;
+    int track = seq_track_find_uid(seq, uid);
+    bool ok = (!item.name || seq_track_rename(seq, track, item.name) == 0) &&
+              exist_params_read(r, seq_track_params(seq, track));
+    uint32_t clips = ok ? r_u32(r) : 0;
+    for (uint32_t i = 0; ok && i < clips; i++)
+        ok = exist_clip_read(r, seq, track, r_u32(r), SEQ_PLACE_END) >= 0;
+    uint32_t edges = ok ? r_u32(r) : 0;
+    for (uint32_t i = 0; ok && !r->failed && i < edges; i++) {
+        uint64_t key = r_u64(r);
+        uint64_t peer = r_u64(r);
+        if (!r->failed && graph_connect_keys(m->graph, key, peer) != 0)
+            log_append_logfile("undo: an edge of %s could not be connected\n",
+                               seq_track_name(seq, track));
+    }
+    if (!ok || r->failed || r->left != 0) {
+        seq_track_remove(seq, track);
+        return false;
+    }
+    exist_restored(m, m->seq_track_tag, uid);
+    for (unsigned int i = 0; i < clips; i++)
+        exist_restored(m, m->seq_clip_tag,
+                       seq_clip_uid(seq, seq_clip_at(seq, track, i)));
+    return true;
+}
+
+static void *exist_capture(void *user_data, const void *target,
+                           size_t target_size, const void *like,
+                           size_t like_size, size_t *out_size) {
+    (void)like;
+    (void)like_size;
+    const UNDO_MODULES *m = &((APP_UNDO *)user_data)->modules;
+    UNDO_OWNER owner;
+    if (!exist_target_read(m, target, target_size, &owner))
+        return NULL;
+    SEQUENCER *seq = m->seq;
+    uint32_t uid = (uint32_t)owner.uid;
+    IMAGE_W w = {0};
+    if (owner.tag == m->seq_track_tag) {
+        int track = seq_track_find_uid(seq, uid);
+        w_u8(&w, track >= 0 ? EXIST_PRESENT : EXIST_ABSENT);
+        if (track >= 0)
+            exist_track_write(&w, m, track);
+    } else {
+        int clip = seq_clip_find_uid(seq, uid);
+        w_u8(&w, clip >= 0 ? EXIST_PRESENT : EXIST_ABSENT);
+        if (clip >= 0) {
+            uint32_t track_uid = seq_clip_track_uid(seq, clip);
+            w_u32(&w, track_uid);
+            w_u32(&w,
+                  clip_place(seq, seq_track_find_uid(seq, track_uid), clip));
+            exist_clip_write(&w, seq, clip);
+        }
+    }
+    return w_done(&w, out_size);
+}
+
+// a live item is never replaced: its CX holds it
+static bool exist_restore(void *user_data, const void *target,
+                          size_t target_size, const void *image, size_t size) {
+    const UNDO_MODULES *m = &((APP_UNDO *)user_data)->modules;
+    UNDO_OWNER owner;
+    if (!exist_target_read(m, target, target_size, &owner))
+        return false;
+    SEQUENCER *seq = m->seq;
+    uint32_t uid = (uint32_t)owner.uid;
+    bool is_track = owner.tag == m->seq_track_tag;
+    int id =
+        is_track ? seq_track_find_uid(seq, uid) : seq_clip_find_uid(seq, uid);
+    IMAGE_R r = {.at = image, .left = size};
+    uint8_t present = r_u8(&r);
+    if (r.failed || present > EXIST_PRESENT)
+        return false;
+    if (present == EXIST_ABSENT) {
+        if (r.left != 0)
+            return false;
+        if (id < 0)
+            return true;
+        return (is_track ? seq_track_remove(seq, id)
+                         : seq_clip_remove(seq, id)) == 0;
+    }
+    if (id >= 0)
+        return false;
+    if (is_track)
+        return exist_track_read(&r, m, uid);
+    int track = seq_track_find_uid(seq, r_u32(&r));
+    unsigned int place = r_u32(&r);
+    if (r.failed || track < 0)
+        return false;
+    int clip = exist_clip_read(&r, seq, track, uid, place);
+    if (clip < 0)
+        return false;
+    if (r.left != 0) {
+        seq_clip_remove(seq, clip);
+        return false;
+    }
+    exist_restored(m, m->seq_clip_tag, uid);
+    return true;
+}
+
+static const HISTORY_KIND exist_kind = {
+    .capture = exist_capture,
+    .restore = exist_restore,
+};
+
 APP_UNDO *app_undo_init(const UNDO_MODULES *modules, size_t budget) {
     if (!modules)
         return NULL;
@@ -643,4 +1043,12 @@ void app_undo_notes(APP_UNDO *undo, uint32_t clip_uid,
     }
     free(image);
     log_append_logfile("undo: notes could not be recorded\n");
+}
+
+void app_undo_existence(APP_UNDO *undo, UNDO_OWNER owner, bool added) {
+    const unsigned char absent = EXIST_ABSENT;
+    if (undo &&
+        history_record(undo->history, &exist_kind, &owner, sizeof(owner),
+                       added ? &absent : NULL, added ? sizeof(absent) : 0) != 0)
+        log_append_logfile("undo: a track or a clip could not be recorded\n");
 }

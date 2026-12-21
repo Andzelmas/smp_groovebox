@@ -1,4 +1,5 @@
 #pragma once
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include "../engine/graph.h"
@@ -7,10 +8,11 @@
 
 // The sequencer's tracks and their clips. Each kind is a flat store of
 // structs that never move while they live: a new one takes the slot a removed
-// one left, yet comes last in the kind's order. A clip belongs to the track
-// whose uid it holds. uids are unique program-wide and never reused. Knows no
-// backend. Every function here is [main-thread]; a track node's process reads
-// only what seq_update hands it, the track's params and the transport.
+// one left, its place in the kind's order is the add's. A clip belongs to the
+// track whose uid it holds. uids are unique program-wide, a removed one's
+// comes back only when an add is given it. Knows no backend. Every function
+// here is [main-thread]; a track node's process reads only what seq_update
+// hands it, the track's params and the transport.
 // A track plays one clip at a time from its anchor beat while the transport
 // rolls, as note on / off on the track's channel: looping, or once when the
 // clip's Loop is off - at its length the track stops itself. Loop turned off
@@ -167,10 +169,16 @@ void seq_events_watch(SEQUENCER *seq, SEQ_EDITED_FN fn, void *arg);
 // a track records, or has a recording queued
 bool seq_recording(SEQUENCER *seq);
 
-// a new track at the end, "Track_N" for N = num, or the lowest N no track has
-// when num is 0 or taken, with its node, a MIDI out and a MIDI in. Its params:
-// Channel, Mute, Quant, Arm, Monitor, Rec_Mode. Returns its uid, 0 on failure
-uint32_t seq_track_add(SEQUENCER *seq, uint32_t num);
+// an add's place past the last
+#define SEQ_PLACE_END UINT_MAX
+
+// a new track at place in the order, "Track_N" for N = num, or the lowest N
+// no track has when num is 0 or taken, with its node, a MIDI out and a MIDI
+// in. uid: 0 for a new one, else one handed out before that no track has.
+// Its params: Channel, Mute, Quant, Arm, Monitor, Rec_Mode. Returns its uid,
+// 0 on failure
+uint32_t seq_track_add(SEQUENCER *seq, uint32_t uid, uint32_t num,
+                       unsigned int place);
 // the track, its clips and its node with the node's edges - the graph ends
 // the notes they left sounding. -1 on error
 int seq_track_remove(SEQUENCER *seq, int track_id);
@@ -205,10 +213,11 @@ void *seq_track_handle(SEQUENCER *seq, int track_id);
 // false (out-params untouched) for a NULL handle
 bool seq_track_resolve(void *handle, SEQUENCER **out_seq, int *out_track_id);
 
-// a new empty clip at the end of the track's, "Clip_N" as for a track's name
-// among the track's clips. Its params: Length in bars of its meter,
+// a new empty clip at place among the track's, uid and "Clip_N" as for a
+// track among the track's clips. Its params: Length in bars of its meter,
 // Meter_Num, Meter_Den, Loop (on). Returns its uid, 0 on failure
-uint32_t seq_clip_add(SEQUENCER *seq, int track_id, uint32_t num);
+uint32_t seq_clip_add(SEQUENCER *seq, int track_id, uint32_t uid, uint32_t num,
+                      unsigned int place);
 // a copy of the clip at the end of its track's: its name if it was renamed
 // (else named as seq_clip_add names a new one), its params' values and its
 // events with new ids. Returns its uid, 0 on failure

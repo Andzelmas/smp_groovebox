@@ -1110,7 +1110,8 @@ static void song_clip_load(SEQUENCER *seq, int track, const JSON_VAL *entry,
         return;
     }
     uint32_t num = song_num_read(entry, file);
-    int clip = seq_clip_find_uid(seq, seq_clip_add(seq, track, num));
+    int clip =
+        seq_clip_find_uid(seq, seq_clip_add(seq, track, 0, num, SEQ_PLACE_END));
     if (clip < 0) {
         log_append_logfile("song: %s:%u: a clip of %s could not be added, "
                            "skipped\n",
@@ -1145,7 +1146,7 @@ static uint32_t song_track_load(const SONG *song, const JSON_VAL *entry,
         return 0;
     }
     uint32_t num = song_num_read(entry, file);
-    uint32_t uid = seq_track_add(seq, num);
+    uint32_t uid = seq_track_add(seq, 0, num, SEQ_PLACE_END);
     int track = seq_track_find_uid(seq, uid);
     if (track < 0) {
         log_append_logfile("song: %s:%u: a track could not be added, skipped "

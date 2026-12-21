@@ -44,6 +44,8 @@ typedef struct _undo_modules {
     uint64_t seq_clip_tag;
     // a restore gave owner another name
     void (*renamed)(void *arg, UNDO_OWNER owner);
+    // a restore added owner back
+    void (*restored)(void *arg, UNDO_OWNER owner);
     void *arg;
 } UNDO_MODULES;
 
@@ -79,3 +81,6 @@ void app_undo_backend_link(APP_UNDO *undo, uint64_t key_a, uint64_t key_b);
 // after the change
 void app_undo_notes(APP_UNDO *undo, uint32_t clip_uid,
                     const SEQ_TOUCHED *touched, size_t count);
+// a track or a clip, with all it holds: before its Remove, or after its Add
+// with added - it was not there before
+void app_undo_existence(APP_UNDO *undo, UNDO_OWNER owner, bool added);
