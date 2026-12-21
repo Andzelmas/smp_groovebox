@@ -61,12 +61,15 @@ typedef enum {
 // song_new load. "" for none, both copied. NULL on failure
 SONG *song_init(const SONG_MODULES *modules, const char *song_dir,
                 const char *template_path);
+// after the plugins are gone: removes the old states folders they may have used
 void song_clean(SONG *song);
 
 // save the song at path: a relative one under song_dir, ~ or absolute as it
 // is. Its last part names the song folder and the file in it, a ".json" end
 // dropped. "" is the current song, or a new dated one in song_dir when there
-// is none. A failure leaves the song that was there. Becomes the current song
+// is none. A failure leaves the song that was there. Becomes the current song.
+// A running plugin may hold paths into the states folder it was loaded from or
+// saved to, so those stay until song_load, song_new or song_clean
 SONG_RESULT song_save(SONG *song, const char *path);
 // replace the song with the one at path, a song folder as song_save takes it
 // or its .json file. A file that is not a song changes nothing. Becomes the
@@ -78,3 +81,7 @@ SONG_RESULT song_load(SONG *song, const char *path);
 // params at their defaults and the MIDI clock wired to the exposed
 // AUDIO_BACKEND_MIDI_CLOCK_OUT. Leaves no current song. Waits as song_load
 void song_new(SONG *song);
+// lilv links an LV2 state in dir to the files outside of it. A link into a
+// song's states folder, which goes with the plugins or a later save, is
+// replaced by a copy of its file. false (logged) when a copy failed
+bool song_links_copy(const char *dir);

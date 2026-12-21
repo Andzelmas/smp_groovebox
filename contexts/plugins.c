@@ -1449,7 +1449,8 @@ static bool plug_preset_paths(const PLUG_PLUG *plug, const char *name,
     return len >= 0 && len < MAX_PATH_STRING;
 }
 
-int plug_plugin_preset_save(void *plug, const char *name) {
+int plug_plugin_preset_save(void *plug, const char *name,
+                            char out_dir[MAX_PATH_STRING]) {
     PLUG_PLUG *cur_plug = (PLUG_PLUG *)plug;
     if (!cur_plug || !cur_plug->plug_instance || !cur_plug->plug_data)
         return -1;
@@ -1505,6 +1506,7 @@ int plug_plugin_preset_save(void *plug, const char *name) {
         if (other->plug == cur_plug->plug)
             plug_presets_clear(other);
     }
+    memcpy(out_dir, bundle, sizeof(bundle));
     return 0;
 }
 

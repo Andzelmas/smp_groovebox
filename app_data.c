@@ -169,6 +169,7 @@ static int clean_memory(APP_INFO *app_data) {
     transport_clean(app_data->transport);
 
     // clean the app_data
+    // after the plugins, it removes files they may hold
     song_clean(app_data->song);
     app_undo_clean(app_data->undo);
     context_sub_clean(app_data->control_data);
@@ -1185,9 +1186,13 @@ static DataActionResult lv2_plugin_action_do(void *user_data,
         return app_param_config_reload(
             root_user_data, plug_plugin_param_container(user_data),
             PARAM_CONFIG_KIND_LV2, plug_plugin_uri(user_data));
-    if (req->type == DATA_ACTION_SAVE)
-        return plugin_preset_saved(
-            plug_plugin_preset_save(user_data, req->save.name));
+    if (req->type == DATA_ACTION_SAVE) {
+        char dir[MAX_PATH_STRING];
+        int saved = plug_plugin_preset_save(user_data, req->save.name, dir);
+        if (saved == 0 && !song_links_copy(dir))
+            saved = -1;
+        return plugin_preset_saved(saved);
+    }
     if (req->type != DATA_ACTION_SET_CHOICE)
         return DATA_ACTION_ERR_INVALID;
 

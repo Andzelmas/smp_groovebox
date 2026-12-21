@@ -182,6 +182,8 @@ Since the file name is made safe by replacing weird symbols with "_" "keys/piano
 
 LV2 presets are saved as bundles in ~/.lv2, where other LV2 hosts find them too (they show the whole name, "keys/piano_1").
 
+Files an LV2 plugin uses are linked in its preset, if preset is getting a path from the song state folder, the path is copied into the presets directory. 
+
 CLAP has no standard place for presets saved by a host, so they go to the clap_preset_dir folder.
 
 ### Songs
@@ -197,7 +199,7 @@ A ".json" at the end is dropped when saving, "Load song" also takes the .json fi
 
 "Save song" with an empty path saves the current song (the last saved or loaded one); without one it makes song_dir/song_<date>_<time>.
 
-The plugin states go into a states_<n> folder next to the json, a new one on each save - the older ones are removed after the json is written, so a crash leaves the old song or the new one. Nothing else in the song folder is touched.
+The plugin states go into a states_<n> folder next to the json, a new one on each save, so a crash leaves the old song or the new one. The plugins may still use files in the older ones, so these are removed on "Load song", "New song" and quit. What a crash left is removed on the first save after the song is loaded again. Nothing else in the song folder is touched.
 
 LV2 plugins save files they use into their state folder as links (a copy for a file from another song's states folder). 
 

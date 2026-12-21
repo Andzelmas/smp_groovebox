@@ -26,6 +26,7 @@
 #define SONG_STATES_PREFIX "states_"
 #define SONG_STATES_DIGITS 9
 #define SONG_STATES_MAX 999999999UL
+#define SONG_STATES_NAME_CAP 32
 // a CLAP plugin's state in the states folder: <id> and this
 #define SONG_CLAP_STATE_EXT ".clapstate"
 // the most a clear waits for the graph to end the dropped edges' notes
@@ -46,6 +47,17 @@
 #define SONG_NOTE_FIELDS 5
 #define SONG_NOTE_FIELDS_MIN 4
 
+// a states folder a running plugin may hold paths into: the one loaded from or
+// one a save made, a failed save's too
+typedef struct _song_held {
+    struct _song_held *next;
+    // both resolved, so one folder is one path however it was typed
+    char path[MAX_PATH_STRING];
+    char file[MAX_PATH_STRING];
+    // the song file named it, now or before
+    bool named;
+} SONG_HELD;
+
 struct _song {
     SONG_MODULES m;
     char song_dir[MAX_PATH_STRING];
@@ -53,6 +65,8 @@ struct _song {
     // the last saved or loaded song's folder and file, "" for none
     char cur_dir[MAX_PATH_STRING];
     char cur_file[MAX_PATH_STRING];
+    // since the last clear, newest first
+    SONG_HELD *held;
 };
 
 // a plugin loaded from the file: its id there and its node's owner. dup:
@@ -225,28 +239,102 @@ static unsigned long song_states_highest(const char *dir) {
     return highest;
 }
 
-// the states folders in dir but keep. Anything else there is the user's
-static void song_states_remove_others(const char *dir, const char *keep) {
+// the states folder name in dir, dir resolved. "" and false (logged) when it is
+// not there or does not fit
+static bool song_states_path(const char *dir, const char *name,
+                             char out[MAX_PATH_STRING]) {
+    char real[PATH_MAX];
+    if (!realpath(dir, real)) {
+        log_append_logfile("song: %s: %s\n", dir, strerror(errno));
+        out[0] = '\0';
+        return false;
+    }
+    if (!song_fits(snprintf(out, MAX_PATH_STRING, "%s/%s", real, name),
+                   MAX_PATH_STRING)) {
+        log_append_logfile("song: %s/%s is too long\n", real, name);
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+static void song_states_remove(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0 || !S_ISDIR(st.st_mode))
+        return;
+    if (path_remove_tree(path) != 0)
+        log_append_logfile("song: %s: %s, the old states stay\n", path,
+                           strerror(errno));
+}
+
+static bool song_states_held(const SONG *song, const char *path) {
+    for (const SONG_HELD *held = song->held; held; held = held->next)
+        if (strcmp(held->path, path) == 0)
+            return true;
+    return false;
+}
+
+// the states folders in dir that are not held: the replaced song's and what a
+// crash left. Anything else there is the user's
+static void song_states_remove_old(const SONG *song, const char *dir) {
     DIR *d = opendir(dir);
     if (!d)
         return;
     struct dirent *entry;
     while ((entry = readdir(d)) != NULL) {
-        if (song_states_index(entry->d_name) == 0 ||
-            strcmp(entry->d_name, keep) == 0)
-            continue;
         char path[MAX_PATH_STRING];
-        struct stat st;
-        if (!song_fits(snprintf(path, sizeof(path), "%s/%s", dir,
-                                entry->d_name),
-                       sizeof(path)) ||
-            lstat(path, &st) != 0 || !S_ISDIR(st.st_mode))
-            continue;
-        if (path_remove_tree(path) != 0)
-            log_append_logfile("song: %s: %s, the old states stay\n", path,
-                               strerror(errno));
+        if (song_states_index(entry->d_name) != 0 &&
+            song_states_path(dir, entry->d_name, path) &&
+            !song_states_held(song, path))
+            song_states_remove(path);
     }
     closedir(d);
+}
+
+// path is a song_states_path, file the song file beside it. NULL (logged) when
+// out of memory
+static SONG_HELD *song_held_new(const char *path, const char *file) {
+    SONG_HELD *held = calloc(1, sizeof(SONG_HELD));
+    if (!held) {
+        log_append_logfile("song: %s: out of memory\n", file);
+        return NULL;
+    }
+    snprintf(held->path, sizeof(held->path), "%s", path);
+    snprintf(held->file, sizeof(held->file), "%.*s%s",
+             (int)(strrchr(path, SONG_SEP) - path), path,
+             strrchr(file, SONG_SEP));
+    return held;
+}
+
+// the states folder the song file names, "" when it cannot be read or names
+// none
+static void song_file_states(const char *file, char out[SONG_STATES_NAME_CAP]) {
+    JSON_DOC *doc = json_read_file(file, NULL);
+    const char *name = json_as_string(json_get(json_root(doc), "states"));
+    snprintf(out, SONG_STATES_NAME_CAP, "%s",
+             name && song_states_index(name) != 0 ? name : "");
+    json_doc_free(doc);
+}
+
+// once the plugins are gone: removes the held folders but keep ("" for none)
+// and those their song files name
+static void song_held_release(SONG *song, const char *keep) {
+    char file[MAX_PATH_STRING] = "";
+    char states[SONG_STATES_NAME_CAP] = "";
+    while (song->held) {
+        SONG_HELD *held = song->held;
+        song->held = held->next;
+        if (strcmp(held->file, file) != 0) {
+            memcpy(file, held->file, sizeof(file));
+            song_file_states(file, states);
+        }
+        const char *name = strrchr(held->path, SONG_SEP) + 1;
+        // not known when the file is gone or broken: what it ever named stays
+        bool stays = states[0] != '\0' ? strcmp(states, name) == 0 : held->named;
+        if (!stays && strcmp(held->path, keep) != 0)
+            song_states_remove(held->path);
+        free(held);
+    }
 }
 
 // whether path has a part that is a states folder name the app makes
@@ -266,10 +354,7 @@ static bool song_path_in_states(const char *path) {
     return false;
 }
 
-// lilv links an LV2 state to the files outside its folder. One into a states
-// folder - of this song, whose old ones the save removes, or of another - is
-// replaced by a copy of its file. false (logged) when a copy failed
-static bool song_links_copy(const char *dir) {
+bool song_links_copy(const char *dir) {
     DIR *d = opendir(dir);
     if (!d) {
         log_append_logfile("song: %s: %s\n", dir, strerror(errno));
@@ -723,31 +808,33 @@ SONG_RESULT song_save(SONG *song, const char *path) {
                            SONG_STATES_PREFIX, highest);
         return SONG_FAILED;
     }
-    char states_name[32];
+    char states_name[SONG_STATES_NAME_CAP];
     char states_dir[MAX_PATH_STRING];
     snprintf(states_name, sizeof(states_name), "%s%lu", SONG_STATES_PREFIX,
              highest + 1);
-    if (!song_fits(snprintf(states_dir, sizeof(states_dir), "%s/%s", dir,
-                            states_name),
-                   sizeof(states_dir)) ||
-        mkdir(states_dir, 0755) != 0) {
-        log_append_logfile("song: %s/%s: %s, not saved\n", dir, states_name,
+    if (!song_states_path(dir, states_name, states_dir))
+        return SONG_FAILED;
+    SONG_HELD *held = song_held_new(states_dir, file);
+    if (!held)
+        return SONG_FAILED;
+    if (mkdir(states_dir, 0755) != 0) {
+        log_append_logfile("song: %s: %s, not saved\n", states_dir,
                            strerror(errno));
+        free(held);
         return SONG_FAILED;
     }
+    held->next = song->held;
+    song->held = held;
     JSON_DOC *doc = song_doc_build(song, states_dir, states_name);
     JSON_ERR err;
     bool written = doc && json_write_file(doc, file, JSON_WRITE_PRETTY, &err);
     if (doc && !written)
         log_append_logfile("song: %s: %s, not saved\n", file, err.msg);
     json_doc_free(doc);
-    if (!written) {
-        if (path_remove_tree(states_dir) != 0)
-            log_append_logfile("song: %s: %s, left behind\n", states_dir,
-                               strerror(errno));
+    if (!written)
         return SONG_FAILED;
-    }
-    song_states_remove_others(dir, states_name);
+    held->named = true;
+    song_states_remove_old(song, dir);
     song_current_set(song, dir, file);
     log_append_logfile("song: %s saved\n", file);
     return SONG_OK;
@@ -836,9 +923,10 @@ static void song_clock_wire(const SONG *song) {
 }
 
 // what a start without a song has
-static void song_empty(const SONG *song) {
+static void song_empty(SONG *song) {
     const SONG_MODULES *m = &song->m;
     song_clear(song);
+    song_held_release(song, "");
     song_params_read(transport_param_container(m->transport), NULL, NULL,
                      NULL);
     size_t osc_count = synth_return_osc_num(m->synth);
@@ -1326,8 +1414,9 @@ static void song_link_load(const SONG *song, const JSON_VAL *link,
                            json_line(link), port_name, peer_name);
 }
 
-// the song in root replaces the one there. dir is its folder
-static void song_apply(const SONG *song, const char *dir, const char *file,
+// the song in root replaces the one there. dir is its folder. false (logged)
+// when out of memory - nothing changed then
+static bool song_apply(SONG *song, const char *dir, const char *file,
                        const JSON_VAL *root) {
     const SONG_MODULES *m = &song->m;
     for (size_t i = 0; i < json_count(root); i++) {
@@ -1342,14 +1431,22 @@ static void song_apply(const SONG *song, const char *dir, const char *file,
     const JSON_VAL *states = json_get(root, "states");
     const char *states_name = json_as_string(states);
     char states_dir[MAX_PATH_STRING] = "";
-    if (states_name && song_states_index(states_name) != 0)
-        snprintf(states_dir, sizeof(states_dir), "%s/%s", dir, states_name);
-    else if (states)
+    SONG_HELD *held = NULL;
+    if (states_name && song_states_index(states_name) != 0) {
+        if (song_states_path(dir, states_name, states_dir)) {
+            held = song_held_new(states_dir, file);
+            if (!held)
+                return false;
+            held->named = true;
+        }
+    } else if (states)
         log_append_logfile("song: %s:%u: \"states\" is not a %s<n> name, the "
                            "plugins load without their states\n",
                            file, json_line(states), SONG_STATES_PREFIX);
 
     song_clear(song);
+    song_held_release(song, states_dir);
+    song->held = held;
     song_params_read(transport_param_container(m->transport),
                      song_member(root, "transport", JSON_OBJECT, file), file,
                      "transport");
@@ -1379,13 +1476,13 @@ static void song_apply(const SONG *song, const char *dir, const char *file,
     const JSON_VAL *links = song_member(root, "links", JSON_ARRAY, file);
     for (size_t i = 0; i < json_count(links); i++)
         song_link_load(song, json_at(links, i), file);
+    return true;
 }
 
 // reads and checks the song file, then the song in it replaces the one there.
 // false (logged) when the file could not be read or is not a song - nothing
 // changed then
-static bool song_load_file(const SONG *song, const char *dir,
-                           const char *file) {
+static bool song_load_file(SONG *song, const char *dir, const char *file) {
     JSON_ERR err;
     JSON_DOC *doc = json_read_file(file, &err);
     if (!doc) {
@@ -1412,10 +1509,11 @@ static bool song_load_file(const SONG *song, const char *dir,
         json_doc_free(doc);
         return false;
     }
-    song_apply(song, dir, file, root);
+    bool applied = song_apply(song, dir, file, root);
     json_doc_free(doc);
-    log_append_logfile("song: %s loaded\n", file);
-    return true;
+    if (applied)
+        log_append_logfile("song: %s loaded\n", file);
+    return applied;
 }
 
 SONG_RESULT song_load(SONG *song, const char *path) {
@@ -1473,4 +1571,9 @@ SONG *song_init(const SONG_MODULES *modules, const char *song_dir,
     return song;
 }
 
-void song_clean(SONG *song) { free(song); }
+void song_clean(SONG *song) {
+    if (!song)
+        return;
+    song_held_release(song, "");
+    free(song);
+}

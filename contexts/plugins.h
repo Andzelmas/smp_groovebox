@@ -76,9 +76,10 @@ int plug_plugin_preset_load(void *plug, uint64_t key);
 // save the plugin's current state as a preset named name, a bundle in ~/.lv2
 // - it replaces the preset saved under the same name. Every instance of the
 // plugin lists it under "User", a name like "keys/piano_1" in categories
-// there. 0 on success, -1 when it failed to save, -2 for an empty name or one
-// ending in '/'
-int plug_plugin_preset_save(void *plug, const char *name);
+// there. 0 on success with the bundle's path in out_dir, -1 when it failed to
+// save, -2 for an empty name or one ending in '/'
+int plug_plugin_preset_save(void *plug, const char *name,
+                            char out_dir[MAX_PATH_STRING]);
 //--------------------------------------------------
 
 // save the plugin's current state into the folder dir, made when missing.
