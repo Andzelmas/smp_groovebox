@@ -307,7 +307,7 @@ static void smp_set_display_name(SMP_SMP *smp){
             strcmp(other->name + other->name_at, base) == 0)
             used[used_count++] = other->name_num;
     }
-    smp->name_num = str_numbered_name(smp->name, sizeof(smp->name), base,
+    smp->name_num = str_numbered_name(smp->name, sizeof(smp->name), base, 0,
                                       used, used_count, &smp->name_at);
 }
 

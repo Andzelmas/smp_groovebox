@@ -280,6 +280,22 @@ DataActionResult ui_nav_action_run_text(UI_LAYER *ui_layer, const UI_NAV_ACTION 
     return ui_nav_action_req_run(ui_layer, action, &req, out_new);
 }
 
+DataActionResult ui_nav_history_run(UI_LAYER *ui_layer, bool redo, char *label,
+                                    size_t label_cap){
+    if(label && label_cap)
+        label[0] = '\0';
+    UI_NAV_ACTION action;
+    if(!ui_nav_context_action_find(ui_layer, ui_layer_state_root_return(ui_layer),
+                                   redo ? DATA_ACTION_REDO : DATA_ACTION_UNDO, &action))
+        return DATA_ACTION_ERR_NOT_ALLOWED;
+    // its text changes once the history moves
+    if(label)
+        snprintf(label, label_cap, "%s", action.action.label ? action.action.label : "");
+    if(!action.action.enabled)
+        return DATA_ACTION_ERR_NOT_ALLOWED;
+    return ui_nav_action_run(ui_layer, &action, NULL);
+}
+
 bool ui_nav_list_row_at(const UI_NAV_LIST_ROWS *rows, size_t idx, DataChoice *out_row){
     return ui_layer_context_list_at(rows->ui_layer, rows->context, rows->list, rows->partial,
                                     rows->branch, idx, out_row);
@@ -1506,4 +1522,14 @@ DataActionResult ui_nav_tracker_length(UI_LAYER *ui_layer, UI_NAV_TRACKER *track
                          ? ui_nav_note_lane_next(ui_layer, s->clip, s->cursor.lane, at->start)
                          : UINT32_MAX;
     return ui_nav_note_session_length(ui_layer, s, longer, until);
+}
+
+DataActionResult ui_nav_tracker_delete(UI_LAYER *ui_layer, UI_NAV_TRACKER *tracker, bool back){
+    if(!tracker)
+        return DATA_ACTION_ERR_INVALID;
+    UI_NAV_NOTE_SESSION *s = &tracker->notes;
+    DataActionResult result = ui_nav_note_session_delete(ui_layer, s);
+    if(result == DATA_ACTION_OK && tracker->delete_jumps && !s->follow)
+        ui_nav_note_session_move(s, 0, back ? -1 : 1);
+    return result;
 }

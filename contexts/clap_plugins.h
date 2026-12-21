@@ -1,4 +1,5 @@
 #pragma once
+#include <limits.h>
 #include <stdbool.h>
 #include "../engine/graph.h"
 #include "../engine/transport.h"
@@ -63,6 +64,13 @@ int clap_plug_state_save(void *plug, const char *path);
 // success, -1 when the plugin has no state extension, the file is not one of
 // its states or it did not load (logged)
 int clap_plug_state_load(void *plug, const char *path);
+// [main-thread] the plugin's state for a project in a malloc'ed *data, NULL
+// for an empty one. 0 on success, -1 when the plugin has no state extension or
+// did not save (logged)
+int clap_plug_state_get(void *plug, void **data, size_t *size);
+// [main-thread] load a state clap_plug_state_get gave. 0 on success, -1 when
+// the plugin has no state extension or did not load it
+int clap_plug_state_set(void *plug, const void *data, size_t size);
 
 // [main-thread] save the plugin's state as a preset named name, in the host's
 // preset folder - it replaces the preset saved under the same name. Every
@@ -120,25 +128,38 @@ void *clap_plug_plugin_list_item_by_key(CLAP_PLUG_INFO *plug_data,
 void *clap_plug_plugin_list_item_by_id(CLAP_PLUG_INFO *plug_data,
                                        const char *id);
 
-// initiate and load plugin from the plugin_list_item. On success returns its
+// a place past every loaded plugin
+#define CLAP_PLUG_PLACE_END UINT_MAX
+// initiate and load plugin from the plugin_list_item. uid: 0 for a new one,
+// else one handed out before that no loaded plugin has. num: its number among
+// the loaded ones of its name, 0 or a used one gives the lowest free. place:
+// its index in load order, past the last puts it last. On success returns its
 // identity uid (always > 0, matching clap_plug_plugin_uid); on failure
 // returns 0.
-uint32_t clap_plug_load_and_activate(void* plugin_item);
+uint32_t clap_plug_load_and_activate(void *plugin_item, uint32_t uid,
+                                     uint32_t num, unsigned int place);
 
 // the idx-th loaded plugin in load order, NULL past the last
 void *clap_plug_plugin_return(CLAP_PLUG_INFO *plug_data, unsigned int idx);
+
+// the loaded plugin with this uid, NULL when none has it
+void *clap_plug_plugin_find_uid(CLAP_PLUG_INFO *plug_data, uint32_t uid);
 
 // return the plugin display name from user_data.
 // the returned string is owned by the plugin and stays valid until the plugin
 // is removed. returns NULL on error.
 const char *clap_plug_plugin_name(void *plug);
 
+// the number in its display name among the loaded ones of its name, from 1. 0
+// on error
+uint32_t clap_plug_plugin_num(void *plug);
+
 // the plugin's descriptor id, the same every run. Valid until the plugin is
 // removed, NULL on error
 const char *clap_plug_plugin_id(void *plug);
 
 // return the plugin's monotonic identity uid (0 on error). Assigned at load,
-// never reused for a different plugin.
+// a removed one's comes back only when a load is given it.
 uint32_t clap_plug_plugin_uid(void *plug);
 
 // [main-thread] the plugin's latency in frames, 0 for none or on error

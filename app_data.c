@@ -9,6 +9,7 @@
 #include <unistd.h>
 // my libraries
 #include "app_data.h"
+#include "app_undo.h"
 #include "backend/audio_backend.h"
 #include "data_actions.h"
 #include "engine/graph.h"
@@ -32,6 +33,9 @@
 #include "util_funcs/path_funcs.h"
 #include "util_funcs/ring_buffer.h"
 #include <threads.h>
+
+// what the undo history may hold
+#define APP_UNDO_BUDGET ((size_t)64 << 20)
 
 // starting size of the data event queue, it grows when a cycle produces more
 // (a CLAP text rescan changes every param of the plugin at once)
@@ -108,7 +112,14 @@ typedef struct _app_info {
     uint32_t seq_clip_uid_seen;
     // saves and loads the whole song
     SONG *song;
+    // the undo history, and its generation as of root's last CHANGED for it
+    APP_UNDO *undo;
+    uint64_t undo_seen;
 } APP_INFO;
+
+static APP_UNDO *app_undo_of(void *root_user_data) {
+    return root_user_data ? ((APP_INFO *)root_user_data)->undo : NULL;
+}
 
 // push one event, growing the queue if it is full
 static void app_data_push_event(APP_INFO *app_data, DataEventType type,
@@ -158,7 +169,9 @@ static int clean_memory(APP_INFO *app_data) {
     transport_clean(app_data->transport);
 
     // clean the app_data
+    // after the plugins, it removes files they may hold
     song_clean(app_data->song);
+    app_undo_clean(app_data->undo);
     context_sub_clean(app_data->control_data);
     free(app_data->events);
     if (app_data->rt_ui_timerfd >= 0)
@@ -517,7 +530,6 @@ static DataActionResult cx_param_action_do(void *user_data,
                                            void *root_user_data,
                                            const DataActionReq *req,
                                            ContextId *out_new) {
-    (void)root_user_data;
     (void)out_new; // none of these actions create anything
     if (!req)
         return DATA_ACTION_ERR_INVALID;
@@ -527,6 +539,7 @@ static DataActionResult cx_param_action_do(void *user_data,
         return DATA_ACTION_ERR_INVALID;
     if (param_is_readonly(container, val_id))
         return DATA_ACTION_ERR_NOT_ALLOWED;
+    app_undo_param(app_undo_of(root_user_data), container, val_id);
     if (req->type == DATA_ACTION_SET_VALUE) {
         if (param_set_value(container, val_id, (PARAM_T)req->set_value.value,
                             NULL, Operation_SetValue) != 0)
@@ -762,6 +775,24 @@ static DataActionResult app_renamed(APP_INFO *app_data, int res,
         return DATA_ACTION_ERR_INVALID;
     app_data_push_event(app_data, DATA_EVENT_CHANGED, id);
     return DATA_ACTION_OK;
+}
+
+// a change of a clip's notes
+static void app_seq_edited(void *arg, int clip_id, const SEQ_TOUCHED *touched,
+                           size_t count) {
+    APP_INFO *app_data = arg;
+    app_undo_notes(app_data->undo, seq_clip_uid(app_data->seq, clip_id),
+                   touched, count);
+}
+
+// an undo renamed a track or a clip, as their Rename does
+static void app_undo_renamed(void *arg, UNDO_OWNER owner) {
+    APP_INFO *app_data = arg;
+    app_data_push_event(app_data, DATA_EVENT_CHANGED,
+                        MAKE_ID(owner.tag, owner.uid));
+    if (owner.tag == DATA_NS_SEQ_TRACK)
+        app_data_push_event(app_data, DATA_EVENT_CHANGED,
+                            MAKE_ID(DATA_NS_SINGLETON, SID_ROOT));
 }
 
 // the Trk container: constant name, the transport's params as children.
@@ -1069,8 +1100,14 @@ static size_t plugin_preset_args(DataActionType type, DataListId list,
     return 1;
 }
 
-// a module's preset load result: 0 loaded, -2 no preset has the key any more
-static DataActionResult plugin_preset_loaded(int loaded) {
+// a preset loaded through a module's load, an undo step when it did
+static DataActionResult
+plugin_preset_load(void *root_user_data, UNDO_OWNER owner, void *plug,
+                   uint64_t key, int (*load)(void *plug, uint64_t key)) {
+    APP_UNDO *undo = app_undo_of(root_user_data);
+    UNDO_STATE state = app_undo_state_take(undo, owner);
+    int loaded = load(plug, key);
+    app_undo_state(undo, owner, state, loaded == 0);
     if (loaded == -2)
         return DATA_ACTION_ERR_STALE; // the preset list changed since the pick
     return loaded == 0 ? DATA_ACTION_OK : DATA_ACTION_ERR_DATA;
@@ -1136,9 +1173,12 @@ static DataActionResult lv2_plugin_action_do(void *user_data,
     (void)out_new; // no action creates anything
     if (!req || !user_data)
         return DATA_ACTION_ERR_INVALID;
-    if (req->type == DATA_ACTION_REMOVE)
+    const UNDO_OWNER owner = {DATA_NS_LV2_PLUG, plug_plugin_uid(user_data)};
+    if (req->type == DATA_ACTION_REMOVE) {
+        app_undo_existence(app_undo_of(root_user_data), owner, false);
         return plug_stop_and_remove_plug(user_data) != 0 ? DATA_ACTION_ERR_DATA
                                                          : DATA_ACTION_OK;
+    }
     if (req->type == DATA_ACTION_COMMAND)
         return plugin_gui_command(user_data, req->id, plug_plugin_gui_available,
                                   plug_plugin_gui_toggle);
@@ -1146,9 +1186,13 @@ static DataActionResult lv2_plugin_action_do(void *user_data,
         return app_param_config_reload(
             root_user_data, plug_plugin_param_container(user_data),
             PARAM_CONFIG_KIND_LV2, plug_plugin_uri(user_data));
-    if (req->type == DATA_ACTION_SAVE)
-        return plugin_preset_saved(
-            plug_plugin_preset_save(user_data, req->save.name));
+    if (req->type == DATA_ACTION_SAVE) {
+        char dir[MAX_PATH_STRING];
+        int saved = plug_plugin_preset_save(user_data, req->save.name, dir);
+        if (saved == 0 && !song_links_copy(dir))
+            saved = -1;
+        return plugin_preset_saved(saved);
+    }
     if (req->type != DATA_ACTION_SET_CHOICE)
         return DATA_ACTION_ERR_INVALID;
 
@@ -1156,8 +1200,9 @@ static DataActionResult lv2_plugin_action_do(void *user_data,
     // also refuses a category row's value
     if (CTXID_NS(value) != DATA_LIST_NS_LV2_PRESET)
         return DATA_ACTION_ERR_INVALID;
-    return plugin_preset_loaded(
-        plug_plugin_preset_load(user_data, value & CTXID_LOCAL_MASK));
+    return plugin_preset_load(root_user_data, owner, user_data,
+                              value & CTXID_LOCAL_MASK,
+                              plug_plugin_preset_load);
 }
 // plug_plugin_name/_latency already match DataOps.name/latency
 static const DataOps lv2_plugin_ops = {
@@ -1272,7 +1317,6 @@ static DataActionResult lv2_plugins_action_do(void *user_data,
                                               void *root_user_data,
                                               const DataActionReq *req,
                                               ContextId *out_new) {
-    (void)root_user_data;
     PLUG_INFO *plug_data = (PLUG_INFO *)user_data;
     if (!plug_data || !req)
         return DATA_ACTION_ERR_INVALID;
@@ -1290,9 +1334,11 @@ static DataActionResult lv2_plugins_action_do(void *user_data,
     if (!found)
         return DATA_ACTION_ERR_STALE; // catalogue changed since the pick
 
-    uint32_t uid = plug_load_and_activate(found);
+    uint32_t uid = plug_load_and_activate(found, 0, 0, PLUG_PLACE_END);
     if (uid == 0)
         return DATA_ACTION_ERR_DATA;
+    app_undo_existence(app_undo_of(root_user_data),
+                       (UNDO_OWNER){DATA_NS_LV2_PLUG, uid}, true);
 
     if (out_new)
         *out_new = MAKE_ID(DATA_NS_LV2_PLUG, uid);
@@ -1368,10 +1414,14 @@ static DataActionResult clap_plugin_action_do(void *user_data,
     (void)out_new; // no action creates anything
     if (!req || !user_data)
         return DATA_ACTION_ERR_INVALID;
-    if (req->type == DATA_ACTION_REMOVE)
+    const UNDO_OWNER owner = {DATA_NS_CLAP_PLUG,
+                              clap_plug_plugin_uid(user_data)};
+    if (req->type == DATA_ACTION_REMOVE) {
+        app_undo_existence(app_undo_of(root_user_data), owner, false);
         return clap_plug_plug_stop_and_clean(user_data) != 0
                    ? DATA_ACTION_ERR_DATA
                    : DATA_ACTION_OK;
+    }
     if (req->type == DATA_ACTION_COMMAND)
         return plugin_gui_command(user_data, req->id,
                                   clap_plug_plugin_gui_available,
@@ -1393,8 +1443,8 @@ static DataActionResult clap_plugin_action_do(void *user_data,
     // also refuses a category row's value
     if (CTXID_NS(value) != DATA_LIST_NS_CLAP_PRESET)
         return DATA_ACTION_ERR_INVALID;
-    return plugin_preset_loaded(
-        clap_plug_preset_load(user_data, value & CTXID_LOCAL_MASK));
+    return plugin_preset_load(root_user_data, owner, user_data,
+                              value & CTXID_LOCAL_MASK, clap_plug_preset_load);
 }
 // clap_plug_plugin_name/_latency already match DataOps.name/latency
 static const DataOps clap_plugin_ops = {
@@ -1511,7 +1561,6 @@ static DataActionResult clap_plugins_action_do(void *user_data,
                                                void *root_user_data,
                                                const DataActionReq *req,
                                                ContextId *out_new) {
-    (void)root_user_data;
     CLAP_PLUG_INFO *plug_data = (CLAP_PLUG_INFO *)user_data;
     if (!plug_data || !req)
         return DATA_ACTION_ERR_INVALID;
@@ -1529,9 +1578,12 @@ static DataActionResult clap_plugins_action_do(void *user_data,
     if (!found)
         return DATA_ACTION_ERR_STALE; // catalogue changed since the pick
 
-    uint32_t uid = clap_plug_load_and_activate(found);
+    uint32_t uid =
+        clap_plug_load_and_activate(found, 0, 0, CLAP_PLUG_PLACE_END);
     if (uid == 0)
         return DATA_ACTION_ERR_DATA;
+    app_undo_existence(app_undo_of(root_user_data),
+                       (UNDO_OWNER){DATA_NS_CLAP_PLUG, uid}, true);
 
     if (out_new)
         *out_new = MAKE_ID(DATA_NS_CLAP_PLUG, uid);
@@ -1820,9 +1872,12 @@ static DataActionResult cx_clip_action_do(void *user_data, void *root_user_data,
         int res = 0;
         if (clip_record_on(seq_clip_play_state(seq, clip, NULL)))
             res = seq_clip_record_end(seq, clip);
-        else if (clip_armed(seq, clip))
+        else if (clip_armed(seq, clip)) {
             res = seq_clip_record(seq, clip);
-        else
+            // its takes do not join an earlier recording's step
+            if (res == 0)
+                app_undo_cut(app_undo_of(root_user_data));
+        } else
             return DATA_ACTION_ERR_NOT_ALLOWED;
         return res == 0 ? DATA_ACTION_OK : DATA_ACTION_ERR_DATA;
     }
@@ -1837,14 +1892,21 @@ static DataActionResult cx_clip_action_do(void *user_data, void *root_user_data,
         uint32_t uid = seq_clip_duplicate(seq, clip);
         if (uid == 0)
             return DATA_ACTION_ERR_DATA;
+        app_undo_existence(app_undo_of(root_user_data),
+                           (UNDO_OWNER){DATA_NS_SEQ_CLIP, uid}, true);
         if (out_new)
             *out_new = MAKE_ID(DATA_NS_SEQ_CLIP, uid);
         return DATA_ACTION_OK;
     }
     case DATA_ACTION_REMOVE:
+        app_undo_existence(
+            app_undo_of(root_user_data),
+            (UNDO_OWNER){DATA_NS_SEQ_CLIP, seq_clip_uid(seq, clip)}, false);
         return seq_clip_remove(seq, clip) == 0 ? DATA_ACTION_OK
                                                : DATA_ACTION_ERR_DATA;
     case DATA_ACTION_RENAME:
+        app_undo_name(app_undo_of(root_user_data),
+                      (UNDO_OWNER){DATA_NS_SEQ_CLIP, seq_clip_uid(seq, clip)});
         return app_renamed(root_user_data,
                            seq_clip_rename(seq, clip, req->rename.name),
                            cx_clip_id(user_data));
@@ -1920,15 +1982,20 @@ static DataActionResult cx_clip_seq_edit(void *user_data, DataSeqEdit *edits,
     SEQ_EDIT *copy = malloc(sizeof(SEQ_EDIT) * count);
     if (!copy)
         return DATA_ACTION_ERR_DATA;
-    for (size_t i = 0; i < count; i++)
+    for (size_t i = 0; i < count; i++) {
         copy[i] = (SEQ_EDIT){
             .op = (SeqEditOp)edits[i].op,
             .event = seq_event_from_data(&edits[i].event),
         };
+        // a UI's INSERT gets a new id
+        if (copy[i].op == SEQ_EDIT_INSERT)
+            copy[i].event.id = 0;
+    }
     SeqEventsResult res = seq_events_edit(seq, clip, copy, count, true);
-    // the module writes back only an applied INSERT's id
-    for (size_t i = 0; i < count; i++)
-        edits[i].event.id = copy[i].event.id;
+    if (res == SEQ_EVENTS_OK)
+        for (size_t i = 0; i < count; i++)
+            if (copy[i].op == SEQ_EDIT_INSERT)
+                edits[i].event.id = copy[i].event.id;
     free(copy);
     return seq_events_result(res);
 }
@@ -2053,13 +2120,20 @@ static DataActionResult cx_track_action_do(void *user_data,
         return app_param_config_reload(root_user_data,
                                        seq_track_params(seq, track),
                                        PARAM_CONFIG_KIND_SEQ_TRACK, "");
-    if (req->type == DATA_ACTION_REMOVE)
+    if (req->type == DATA_ACTION_REMOVE) {
+        app_undo_existence(
+            app_undo_of(root_user_data),
+            (UNDO_OWNER){DATA_NS_SEQ_TRACK, seq_track_uid(seq, track)}, false);
         return seq_track_remove(seq, track) == 0 ? DATA_ACTION_OK
                                                  : DATA_ACTION_ERR_DATA;
+    }
     if (req->type == DATA_ACTION_STOP)
         return seq_track_stop(seq, track) == 0 ? DATA_ACTION_OK
                                                : DATA_ACTION_ERR_DATA;
     if (req->type == DATA_ACTION_RENAME) {
+        app_undo_name(
+            app_undo_of(root_user_data),
+            (UNDO_OWNER){DATA_NS_SEQ_TRACK, seq_track_uid(seq, track)});
         DataActionResult res =
             app_renamed(root_user_data,
                         seq_track_rename(seq, track, req->rename.name),
@@ -2072,9 +2146,11 @@ static DataActionResult cx_track_action_do(void *user_data,
     }
     if (req->type != DATA_ACTION_COMMAND || req->id != TRACK_ACTION_ADD_CLIP)
         return DATA_ACTION_ERR_INVALID;
-    uint32_t uid = seq_clip_add(seq, track, 0);
+    uint32_t uid = seq_clip_add(seq, track, 0, 0, SEQ_PLACE_END);
     if (uid == 0)
         return DATA_ACTION_ERR_DATA;
+    app_undo_existence(app_undo_of(root_user_data),
+                       (UNDO_OWNER){DATA_NS_SEQ_CLIP, uid}, true);
     if (out_new)
         *out_new = MAKE_ID(DATA_NS_SEQ_CLIP, uid);
     return DATA_ACTION_OK;
@@ -2134,14 +2210,15 @@ static DataActionResult sequencer_action_do(void *user_data,
                                             void *root_user_data,
                                             const DataActionReq *req,
                                             ContextId *out_new) {
-    (void)root_user_data;
     SEQUENCER *seq = (SEQUENCER *)user_data;
     if (!seq || !req || req->type != DATA_ACTION_COMMAND ||
         req->id != SEQ_ACTION_ADD_TRACK)
         return DATA_ACTION_ERR_INVALID;
-    uint32_t uid = seq_track_add(seq, 0);
+    uint32_t uid = seq_track_add(seq, 0, 0, SEQ_PLACE_END);
     if (uid == 0)
         return DATA_ACTION_ERR_DATA;
+    app_undo_existence(app_undo_of(root_user_data),
+                       (UNDO_OWNER){DATA_NS_SEQ_TRACK, uid}, true);
     if (out_new)
         *out_new = MAKE_ID(DATA_NS_SEQ_TRACK, uid);
     return DATA_ACTION_OK;
@@ -2222,23 +2299,11 @@ static const char *owner_label(APP_INFO *app_data, uint64_t owner_tag,
                                uint64_t owner_uid) {
     switch ((unsigned)owner_tag) {
     case DATA_NS_LV2_PLUG:
-        for (unsigned int i = 0;; i++) {
-            void *plug = plug_plugin_return(app_data->plug_data, i);
-            if (!plug)
-                break;
-            if (plug_plugin_uid(plug) == (uint32_t)owner_uid)
-                return plug_plugin_name(plug);
-        }
-        break;
+        return plug_plugin_name(
+            plug_plugin_find_uid(app_data->plug_data, (uint32_t)owner_uid));
     case DATA_NS_CLAP_PLUG:
-        for (unsigned int i = 0;; i++) {
-            void *plug = clap_plug_plugin_return(app_data->clap_plug_data, i);
-            if (!plug)
-                break;
-            if (clap_plug_plugin_uid(plug) == (uint32_t)owner_uid)
-                return clap_plug_plugin_name(plug);
-        }
-        break;
+        return clap_plug_plugin_name(clap_plug_plugin_find_uid(
+            app_data->clap_plug_data, (uint32_t)owner_uid));
     case DATA_NS_SYNTH_OSC:
         for (unsigned int i = 0;; i++) {
             void *osc = synth_osc_return(app_data->synth_data, i);
@@ -2416,6 +2481,24 @@ static size_t root_action_list(void *user_data, void *root_user_data,
             .enabled = true,
             .style = DATA_ACTION_STYLE_DANGEROUS,
         };
+    if (n < cap)
+        out[n++] = (DataAction){
+            .type = DATA_ACTION_UNDO,
+            .label = app_undo_label(app_data->undo, false),
+            .tooltip = "Take back the last change",
+            .enabled = app_undo_can(app_data->undo, false) &&
+                       !seq_recording(app_data->seq),
+            .style = DATA_ACTION_STYLE_NORMAL,
+        };
+    if (n < cap)
+        out[n++] = (DataAction){
+            .type = DATA_ACTION_REDO,
+            .label = app_undo_label(app_data->undo, true),
+            .tooltip = "Make the last change taken back again",
+            .enabled = app_undo_can(app_data->undo, true) &&
+                       !seq_recording(app_data->seq),
+            .style = DATA_ACTION_STYLE_NORMAL,
+        };
     return n;
 }
 
@@ -2561,6 +2644,7 @@ static DataActionResult root_graph_connect_do(APP_INFO *app_data,
     bool any_failed = false;
     for (size_t i = 0; i < req->connect.target_count; i++) {
         uint64_t target_key = req->connect.targets[i] & CTXID_LOCAL_MASK;
+        app_undo_graph_link(app_data->undo, source.key, target_key);
         int rc = graph_port_keys_connected(graph, source.key, target_key)
                      ? graph_disconnect_keys(graph, source.key, target_key)
                      : graph_connect_keys(graph, source.key, target_key);
@@ -2602,6 +2686,7 @@ static DataActionResult root_extr_connect_do(APP_INFO *app_data,
     bool any_failed = false;
     for (size_t i = 0; i < req->connect.target_count; i++) {
         uint64_t target_key = req->connect.targets[i] & CTXID_LOCAL_MASK;
+        app_undo_backend_link(app_data->undo, source.key, target_key);
         bool linked =
             audio_backend_port_keys_connected(backend, source.key, target_key);
         int rc =
@@ -2621,8 +2706,9 @@ static DataActionResult root_song_result(SONG_RESULT result) {
 }
 
 // a load drops and makes links after a backend port sync whose news
-// app_data_update did not see
+// app_data_update did not see. What the history holds is of the old song
 static void root_song_replaced(APP_INFO *app_data) {
+    app_undo_clear(app_data->undo);
     app_data_push_event(app_data, DATA_EVENT_CHANGED,
                         MAKE_ID(DATA_NS_SINGLETON, SID_ROOT));
 }
@@ -2649,6 +2735,17 @@ static DataActionResult root_action_do(void *user_data, void *root_user_data,
         root_song_replaced(app_data);
         return DATA_ACTION_OK;
     }
+    if (req->type == DATA_ACTION_UNDO || req->type == DATA_ACTION_REDO) {
+        // a recording's Replace would erase again the notes an undo puts back
+        if (seq_recording(app_data->seq))
+            return DATA_ACTION_ERR_NOT_ALLOWED;
+        HistoryApply applied =
+            app_undo_apply(app_data->undo, req->type == DATA_ACTION_REDO);
+        if (applied == HISTORY_NONE)
+            return DATA_ACTION_ERR_NOT_ALLOWED;
+        return applied == HISTORY_APPLIED ? DATA_ACTION_OK
+                                          : DATA_ACTION_ERR_STALE;
+    }
     if (req->type == DATA_ACTION_COMMAND) {
         int rc = -1;
         if (req->id == ROOT_ACTION_PLAY)
@@ -2670,8 +2767,28 @@ static DataActionResult root_action_do(void *user_data, void *root_user_data,
     return DATA_ACTION_ERR_INVALID;
 }
 
+// root's Undo / Redo labels and enabled change with the history
+static void root_history_begin(void *user_data, const char *label) {
+    APP_INFO *app_data = user_data;
+    if (app_data)
+        app_undo_begin(app_data->undo, label, false);
+}
+static void root_history_end(void *user_data) {
+    APP_INFO *app_data = user_data;
+    if (!app_data)
+        return;
+    app_undo_end(app_data->undo);
+    uint64_t generation = app_undo_generation(app_data->undo);
+    if (generation != app_data->undo_seen) {
+        app_data->undo_seen = generation;
+        app_data_push_event(app_data, DATA_EVENT_CHANGED,
+                            MAKE_ID(DATA_NS_SINGLETON, SID_ROOT));
+    }
+}
+
 static const DataOps root_ops = {
-    .capabilities = DATA_CAP_NAME | DATA_CAP_CHILDREN | DATA_CAP_ACTIONS,
+    .capabilities = DATA_CAP_NAME | DATA_CAP_CHILDREN | DATA_CAP_ACTIONS |
+                    DATA_CAP_HISTORY,
     .id = root_id,
     .child_count = root_child_count,
     .child_at = root_child_at,
@@ -2681,6 +2798,8 @@ static const DataOps root_ops = {
     .list_at = root_list_at,
     .action_do = root_action_do,
     .name = root_name,
+    .history_begin = root_history_begin,
+    .history_end = root_history_end,
 };
 
 // owner's param config file in dir, named by path_safe_name - the owner
@@ -2758,6 +2877,32 @@ static void app_param_config_sync(APP_INFO *app_data, PRM_CONTAIN *container,
     } else if (access(path, F_OK) == 0)
         return;
     app_param_config_create(app_data->param_config_dir, container, owner, path);
+}
+
+// an undo added owner back: its params get the param config as a new one's
+static void app_undo_restored(void *arg, UNDO_OWNER owner) {
+    APP_INFO *app_data = arg;
+    SEQUENCER *seq = app_data->seq;
+    uint32_t uid = (uint32_t)owner.uid;
+    if (owner.tag == DATA_NS_SEQ_TRACK)
+        app_param_config_sync(
+            app_data, seq_track_params(seq, seq_track_find_uid(seq, uid)),
+            PARAM_CONFIG_KIND_SEQ_TRACK, "", true);
+    else if (owner.tag == DATA_NS_SEQ_CLIP)
+        app_param_config_sync(app_data,
+                              seq_clip_params(seq, seq_clip_find_uid(seq, uid)),
+                              PARAM_CONFIG_KIND_SEQ_CLIP, "", true);
+    else if (owner.tag == DATA_NS_LV2_PLUG) {
+        void *plug = plug_plugin_find_uid(app_data->plug_data, uid);
+        app_param_config_sync(app_data, plug_plugin_param_container(plug),
+                              PARAM_CONFIG_KIND_LV2, plug_plugin_uri(plug),
+                              true);
+    } else if (owner.tag == DATA_NS_CLAP_PLUG) {
+        void *plug = clap_plug_plugin_find_uid(app_data->clap_plug_data, uid);
+        app_param_config_sync(app_data, clap_plug_plugin_param_container(plug),
+                              PARAM_CONFIG_KIND_CLAP, clap_plug_plugin_id(plug),
+                              true);
+    }
 }
 
 static bool app_param_config_on(APP_INFO *app_data) {
@@ -2911,6 +3056,8 @@ DataObject app_init(void) {
     app_data->seq_track_uid_seen = 0;
     app_data->seq_clip_uid_seen = 0;
     app_data->song = NULL;
+    app_data->undo = NULL;
+    app_data->undo_seen = 0;
 
     const SETTINGS_KEY params_keys[] = {
         {.key = "param_config_dir",
@@ -3081,6 +3228,30 @@ DataObject app_init(void) {
         clean_memory(app_data);
         return invalid;
     }
+    const UNDO_MODULES undo_modules = {
+        .graph = app_data->graph,
+        .backend = app_data->backend,
+        .transport = app_data->transport,
+        .synth = app_data->synth_data,
+        .lv2 = app_data->plug_data,
+        .clap = app_data->clap_plug_data,
+        .seq = app_data->seq,
+        .trk = {DATA_NS_SINGLETON, SID_TRK},
+        .synth_osc_tag = DATA_NS_SYNTH_OSC,
+        .lv2_tag = DATA_NS_LV2_PLUG,
+        .clap_tag = DATA_NS_CLAP_PLUG,
+        .seq_track_tag = DATA_NS_SEQ_TRACK,
+        .seq_clip_tag = DATA_NS_SEQ_CLIP,
+        .renamed = app_undo_renamed,
+        .restored = app_undo_restored,
+        .arg = app_data,
+    };
+    app_data->undo = app_undo_init(&undo_modules, APP_UNDO_BUDGET);
+    if (!app_data->undo) {
+        clean_memory(app_data);
+        return invalid;
+    }
+    seq_events_watch(app_data->seq, app_seq_edited, app_data);
     // the first cycle already runs a plan with every node
     if (graph_plan_update(app_data->graph) != 0) {
         clean_memory(app_data);
@@ -3298,7 +3469,8 @@ static void app_param_container_update(APP_INFO *app_data,
 }
 
 // every params container. Sample, plugin, track and clip uids only grow, so
-// one above the newest seen is new; the synth's and Trk's were new in app_init
+// one above the newest seen is new - app_undo_restored takes one an undo adds
+// back; the synth's and Trk's were new in app_init
 static void app_param_containers_update(APP_INFO *app_data) {
     app_param_container_update(app_data,
                                transport_param_container(app_data->transport),
@@ -3412,8 +3584,11 @@ void app_data_update(void *root_user_data) {
     app_wake_hwin_watch(app_data);
     app_audio_config_update(app_data);
     graph_compensation_set(app_data->graph, transport_pdc(app_data->transport));
-    // the tracks' clips as they are now, before a new track's node runs
+    // the tracks' clips as they are now, before a new track's node runs. What
+    // they recorded is one step while it stays on top
+    app_undo_begin(app_data->undo, "Record", true);
     seq_update(app_data->seq);
+    root_history_end(app_data);
     // publish what the contexts changed in the graph, free what the audio
     // thread no longer runs
     graph_plan_update(app_data->graph);

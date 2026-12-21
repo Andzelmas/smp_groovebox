@@ -249,6 +249,7 @@ struct _graph {
     _Atomic(GRAPH_PLAN *) plan;
     atomic_uint ack;
     atomic_uint ran;
+    atomic_uint cycles;       // graph_cycles, written on [audio-thread]
     unsigned int plan_gen;    // the newest plan's, 0 = none yet
     uint64_t plan_built_from; // generation it was built from
     GRAPH_PLAN *retired_plans;
@@ -531,6 +532,7 @@ GRAPH *graph_new(uint32_t max_buffer_size) {
     atomic_init(&graph->plan, NULL);
     atomic_init(&graph->ack, 0U);
     atomic_init(&graph->ran, 0U);
+    atomic_init(&graph->cycles, 0U);
     return graph;
 }
 
@@ -1869,6 +1871,7 @@ void graph_process_rt(GRAPH *graph, NFRAMES_T nframes) {
         }
     }
     atomic_store(&graph->ran, plan->gen);
+    atomic_fetch_add(&graph->cycles, 1U);
 }
 
 bool graph_plan_ran(const GRAPH *graph) {
@@ -1881,6 +1884,10 @@ bool graph_plan_ran(const GRAPH *graph) {
         if (!atomic_load(&plan->ends[i]->ended))
             return false;
     return true;
+}
+
+unsigned int graph_cycles(const GRAPH *graph) {
+    return graph ? atomic_load(&graph->cycles) : 0;
 }
 
 void graph_midi_drops_take(GRAPH *graph, GRAPH_DROPS_FN fn, void *arg) {

@@ -5,6 +5,7 @@
 #include "../util_funcs/tree_index.h"
 #include "../window/host_window.h"
 #include "params.h"
+#include <limits.h>
 #include <stdbool.h>
 #include <stdlib.h>
 
@@ -75,9 +76,10 @@ int plug_plugin_preset_load(void *plug, uint64_t key);
 // save the plugin's current state as a preset named name, a bundle in ~/.lv2
 // - it replaces the preset saved under the same name. Every instance of the
 // plugin lists it under "User", a name like "keys/piano_1" in categories
-// there. 0 on success, -1 when it failed to save, -2 for an empty name or one
-// ending in '/'
-int plug_plugin_preset_save(void *plug, const char *name);
+// there. 0 on success with the bundle's path in out_dir, -1 when it failed to
+// save, -2 for an empty name or one ending in '/'
+int plug_plugin_preset_save(void *plug, const char *name,
+                            char out_dir[MAX_PATH_STRING]);
 //--------------------------------------------------
 
 // save the plugin's current state into the folder dir, made when missing.
@@ -88,30 +90,50 @@ int plug_plugin_state_save(void *plug, const char *dir);
 // meanwhile. 0 on success, -1 when it could not be read or is another
 // plugin's
 int plug_plugin_state_load(void *plug, const char *dir);
+// the plugin's current state as text in a malloc'ed *data, its NUL counted in
+// *size. The files it uses stay as the paths it gives, one it would make for
+// the state is left out. 0 on success, -1 on failure
+int plug_plugin_state_get(void *plug, void **data, size_t *size);
+// restore a state plug_plugin_state_get gave, the plugin paused meanwhile. 0
+// on success, -1 when it can not be read or is another plugin's
+int plug_plugin_state_set(void *plug, const void *data, size_t size);
 
 // read the main-thread audio-thread comm messages and launch apropriate
 // functions (stop, start processes etc.)
 int plug_read_rt_to_ui_messages(PLUG_INFO *plug_data);
 int plug_read_ui_to_rt_messages(PLUG_INFO *plug_data);
 
-// initialize a plugin instance. On success returns its identity uid (always
-// > 0, matching plug_plugin_uid); on failure returns 0.
-uint32_t plug_load_and_activate(void *plugin_item);
+// a place past every loaded plugin
+#define PLUG_PLACE_END UINT_MAX
+// initialize a plugin instance. uid: 0 for a new one, else one handed out
+// before that no loaded plugin has. num: its number among the loaded ones of
+// its name, 0 or a used one gives the lowest free. place: its index in load
+// order, past the last puts it last. On success returns its identity uid
+// (always > 0, matching plug_plugin_uid); on failure returns 0.
+uint32_t plug_load_and_activate(void *plugin_item, uint32_t uid, uint32_t num,
+                                unsigned int place);
 
 // the idx-th loaded plugin in load order, NULL past the last
 void *plug_plugin_return(PLUG_INFO *plug_data, unsigned int idx);
+
+// the loaded plugin with this uid, NULL when none has it
+void *plug_plugin_find_uid(PLUG_INFO *plug_data, uint32_t uid);
 
 // return the plugin display name from user_data.
 // the returned string is owned by the plugin and stays valid until the plugin
 // is removed. returns NULL on error.
 const char *plug_plugin_name(void *plug);
 
+// the number in its display name among the loaded ones of its name, from 1. 0
+// on error
+uint32_t plug_plugin_num(void *plug);
+
 // the plugin's URI, the same every run. Valid until the plugin is removed,
 // NULL on error
 const char *plug_plugin_uri(void *plug);
 
 // return the plugin's monotonic identity uid (0 on error). Assigned at load,
-// never reused for a different plugin.
+// a removed one's comes back only when a load is given it.
 uint32_t plug_plugin_uid(void *plug);
 
 // [main-thread] the plugin's latency in frames, 0 for none or on error

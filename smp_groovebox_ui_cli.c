@@ -8,6 +8,7 @@
 #include <limits.h>
 #include <math.h>
 #include <poll.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -115,6 +116,73 @@ static void enterRawModeAgain() {
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw_termios);
 }
 
+// a frame is drawn over the last one and sent in one write, each line erased
+// after its text. A terminal that knows mode 2026 shows the frame at once
+static char frame_buf[1 << 16];
+static size_t frame_len;
+// a newline goes out only once text follows it, so a frame as tall as the
+// terminal does not scroll it
+static bool frame_newline;
+
+static void helper_frame_send(void) {
+    fflush(stdout);
+    size_t sent = 0;
+    while (sent < frame_len) {
+        ssize_t n = write(STDOUT_FILENO, frame_buf + sent, frame_len - sent);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
+        sent += (size_t)n;
+    }
+    frame_len = 0;
+}
+
+static void helper_frame_put(const char *text, size_t len) {
+    if (frame_len + len > sizeof(frame_buf))
+        helper_frame_send();
+    memcpy(frame_buf + frame_len, text, len);
+    frame_len += len;
+}
+
+// printf into the frame, cut at 4 KB a call
+__attribute__((format(printf, 1, 2))) static void helper_frame_printf(const char *fmt, ...) {
+    char text[4096];
+    va_list args;
+    va_start(args, fmt);
+    int len = vsnprintf(text, sizeof(text), fmt, args);
+    va_end(args);
+    if (len < 0)
+        return;
+    if ((size_t)len >= sizeof(text))
+        len = sizeof(text) - 1;
+    const char *from = text, *end = text + len;
+    while (from < end) {
+        if (frame_newline) {
+            helper_frame_put("\e[K\n", 4);
+            frame_newline = false;
+        }
+        const char *nl = memchr(from, '\n', (size_t)(end - from));
+        helper_frame_put(from, (size_t)((nl ? nl : end) - from));
+        if (!nl)
+            break;
+        frame_newline = true;
+        from = nl + 1;
+    }
+}
+
+static void helper_frame_begin(void) {
+    frame_len = 0;
+    frame_newline = false;
+    helper_frame_printf("\e[?2026h\e[H");
+}
+
+static void helper_frame_flush(void) {
+    frame_newline = false;
+    helper_frame_printf("\e[J\e[?2026l");
+    helper_frame_send();
+}
+
 enum UiPurpose{
     UI_PURPOSE_HOVERED = 1,
     UI_PURPOSE_SELECTED = 2,
@@ -182,59 +250,85 @@ static void helper_list_title(const UI_NAV_LIST_ROWS *rows, const char *name,
 
 static void helper_list_render(UI_NAV_LIST_ROWS *rows, const char *header,
                                const char *status, size_t cursor_idx) {
-    printf("-- %s --\n\n", header);
+    helper_frame_printf("-- %s --\n\n", header);
 
     UI_WINDOWING_SOURCE source = ui_nav_list_source(rows);
     size_t slice_items[VIEW_ROWS];
     UI_WINDOWING_SLICE slice = {.items = slice_items, .capacity = VIEW_ROWS};
     ui_windowing_fill_around_cursor(&source, cursor_idx, &slice);
     if (slice.count == 0)
-        printf("(no options)\n");
+        helper_frame_printf("(no options)\n");
 
     if (slice.more_before)
-        printf("-...-\n");
+        helper_frame_printf("-...-\n");
     DataChoice row;
     for (size_t r = 0; r < slice.count; r++) {
         if (!ui_nav_list_row_at(rows, slice.items[r], &row))
             continue;
         // the group tells same-named rows apart until one group is shown
         bool grouped = rows->filter->group == 0 && row.group_key != 0;
-        printf("%s%s%s%s%s%s\n", r == slice.cursor_slot ? ">" : "",
-               grouped ? (row.group_label ? row.group_label : "?") : "",
-               grouped ? ": " : "", row.label ? row.label : "?",
-               (row.flags & DATA_CHOICE_BRANCH) ? "/" : "",
-               (row.flags & DATA_CHOICE_LINKED) ? " [connected]" : "");
+        helper_frame_printf("%s%s%s%s%s%s\n", r == slice.cursor_slot ? ">" : "",
+                            grouped ? (row.group_label ? row.group_label : "?") : "",
+                            grouped ? ": " : "", row.label ? row.label : "?",
+                            (row.flags & DATA_CHOICE_BRANCH) ? "/" : "",
+                            (row.flags & DATA_CHOICE_LINKED) ? " [connected]" : "");
     }
     if (slice.more_after)
-        printf("-...-\n");
+        helper_frame_printf("-...-\n");
 
     if (status && status[0])
-        printf("\n%s\n\n", status);
+        helper_frame_printf("\n%s\n\n", status);
+}
+
+// a long label is cut, never the tail
+static void helper_label_tail(char *msg, size_t cap, const char *label, const char *tail) {
+    size_t tail_len = strlen(tail);
+    int shown = cap > tail_len ? (int)(cap - tail_len - 1) : 0;
+    snprintf(msg, cap, "%.*s%s", shown, label, tail);
 }
 
 static void helper_action_result_msg(DataActionResult result, const char *label,
                                      char *msg, size_t msg_cap) {
+    const char *tail = NULL;
     switch (result) {
     case DATA_ACTION_OK:
-        snprintf(msg, msg_cap, "%s: done.", label);
+        tail = ": done.";
         break;
     case DATA_ACTION_ERR_INVALID:
-        snprintf(msg, msg_cap, "%s: invalid request.", label);
+        tail = ": invalid request.";
         break;
     case DATA_ACTION_ERR_NOT_ALLOWED:
-        snprintf(msg, msg_cap, "%s: not allowed right now.", label);
+        tail = ": not allowed right now.";
         break;
     case DATA_ACTION_ERR_STALE:
-        snprintf(msg, msg_cap, "%s: choice no longer valid, try again.", label);
+        tail = ": choice no longer valid, try again.";
         break;
     case DATA_ACTION_ERR_DATA:
-        snprintf(msg, msg_cap, "%s: rejected (could not load or apply).", label);
+        tail = ": rejected (could not load or apply).";
         break;
     }
+    if (tail)
+        helper_label_tail(msg, msg_cap, label, tail);
 }
 
 static const char *helper_action_label(const DataAction *action) {
     return action->label ? action->label : "action";
+}
+
+// root's Undo, or its Redo: the z / Z keys
+static void helper_history_key(UI_LAYER *ui_layer, bool redo, char *msg, size_t cap) {
+    char label[160];
+    DataActionResult result = ui_nav_history_run(ui_layer, redo, label, sizeof(label));
+    // a label naming a step: there is one, it is off for now
+    bool step = label[0] && strcmp(label, redo ? "Redo" : "Undo") != 0;
+    if (result == DATA_ACTION_ERR_NOT_ALLOWED && step)
+        helper_label_tail(msg, cap, label, ": not now.");
+    else if (result == DATA_ACTION_ERR_NOT_ALLOWED)
+        snprintf(msg, cap, "Nothing to %s.", redo ? "redo" : "undo");
+    else if (result == DATA_ACTION_ERR_STALE)
+        helper_label_tail(msg, cap, label, ": what is gone could not be restored.");
+    else
+        helper_action_result_msg(result, label, msg, cap);
 }
 
 // each action gets the first free letter of its label, else any free letter.
@@ -445,6 +539,7 @@ static bool helper_notes_changed(UI_LAYER *ui_layer, const NOTES_VIEW *view) {
 // Returns the key, EOF once stdin has ended, or INPUT_WAIT_REDRAW as soon as a
 // view shows a change
 static int helper_input_wait(const VIEWS_SYNC *sync) {
+    helper_frame_flush();
     struct pollfd fds[2] = {{.fd = STDIN_FILENO, .events = POLLIN},
                             {.fd = sync->wake_fd, .events = POLLIN}};
     int nfds = sync->wake_fd >= 0 ? 2 : 1;
@@ -672,84 +767,91 @@ static void helper_notes_render(UI_LAYER *ui_layer, const NOTES_VIEW *view, cons
     const char *clip_name = ui_layer_context_name_return(ui_layer, s->clip);
     const char *track_name = ui_layer_context_name_return(
         ui_layer, ui_layer_context_parent_return(ui_layer, s->clip));
-    printf("----| Notes: %s / %s |----\n", track_name ? track_name : "?",
-           clip_name ? clip_name : "?");
+    helper_frame_printf("----| Notes: %s / %s |----\n", track_name ? track_name : "?",
+                        clip_name ? clip_name : "?");
 
     uint32_t bars = ph->length / f->bar;
     uint32_t steps = ui_nav_note_session_steps(s);
-    printf("%u/%u, %u bar%s, %u step%s a beat | %s%s", f->bar / f->beat,
-           4 * DATA_SEQ_PPQ / f->beat, bars, bars == 1 ? "" : "s", steps, steps == 1 ? "" : "s",
-           helper_notes_state(ph->flags), helper_notes_rec_state(ph->flags));
+    helper_frame_printf("%u/%u, %u bar%s, %u step%s a beat | %s%s", f->bar / f->beat,
+                        4 * DATA_SEQ_PPQ / f->beat, bars, bars == 1 ? "" : "s", steps,
+                        steps == 1 ? "" : "s", helper_notes_state(ph->flags),
+                        helper_notes_rec_state(ph->flags));
     if (ph->flags & DATA_SEQ_PLAYING) {
         char at[32];
         helper_notes_position(f, ph->tick, at, sizeof(at));
-        printf(" %s", at);
+        helper_frame_printf(" %s", at);
     }
     if (s->follow)
-        printf(", follow");
+        helper_frame_printf(", follow");
     if (f->past_end)
-        printf(" | %zu past the end", f->past_end);
+        helper_frame_printf(" | %zu past the end", f->past_end);
     char length[32];
     helper_notes_length_text(s->length, f->step, length, sizeof(length));
-    printf("\nNew notes: octave %d, velocity %d, length %s", view->tracker.octave,
-           (int)s->velocity, length);
+    helper_frame_printf("\nNew notes: octave %d, velocity %d, length %s", view->tracker.octave,
+                        (int)s->velocity, length);
     uint32_t jump = ui_nav_note_session_jump_steps(s);
-    printf("\n");
+    helper_frame_printf("\n");
     if (jump)
-        printf("jump %u step%s", jump, jump == 1 ? "" : "s");
+        helper_frame_printf("jump %u step%s", jump, jump == 1 ? "" : "s");
     else
-        printf("jump a bar");
-    printf("%s\n%*s", tr->enter_jumps ? ", after notes" : "", NOTES_LABEL_W, "");
+        helper_frame_printf("jump a bar");
+    if (tr->enter_jumps || tr->delete_jumps)
+        helper_frame_printf(", after %s%s%s", tr->enter_jumps ? "notes" : "",
+                            tr->enter_jumps && tr->delete_jumps ? " and " : "",
+                            tr->delete_jumps ? "deletes" : "");
+    helper_frame_printf("\n%*s", NOTES_LABEL_W, "");
     for (uint32_t c = 0; c < tr->lanes; c++) {
         char head[16];
         snprintf(head, sizeof(head), "lane %u", tr->first_lane + c + 1);
-        printf("%-*s", NOTES_CELL_W, head);
+        helper_frame_printf("%-*s", NOTES_CELL_W, head);
     }
-    printf("\n%s\n", w->first > 0 ? "    ..." : "");
+    helper_frame_printf("\n%s\n", w->first > 0 ? "    ..." : "");
 
     for (uint32_t r = 0; r < f->rows; r++) {
         uint32_t tick = w->first + r * f->step;
         char label[16];
         helper_notes_row_label(f, tick, label, sizeof(label));
         bool bar_row = tick % f->bar == 0;
-        printf("%c%s%s%s ", f->play_row == tick / f->step ? '>' : ' ', bar_row ? "\e[1m" : "",
-               label, bar_row ? "\e[22m" : "");
+        helper_frame_printf("%c%s%s%s ", f->play_row == tick / f->step ? '>' : ' ',
+                            bar_row ? "\e[1m" : "", label, bar_row ? "\e[22m" : "");
         for (uint32_t c = 0; c < tr->lanes; c++) {
             char text[32];
             helper_notes_cell_text(&notes_cells[r * tr->lanes + c], w, text, sizeof(text));
             bool cursor = r == f->cursor_row && tr->first_lane + c == s->cursor.lane;
-            printf("%s%-*s%s ", cursor ? "\e[7m" : "", NOTES_CELL_W - 1, text,
-                   cursor ? "\e[27m" : "");
+            helper_frame_printf("%s%-*s%s ", cursor ? "\e[7m" : "", NOTES_CELL_W - 1, text,
+                                cursor ? "\e[27m" : "");
         }
-        printf("\n");
+        helper_frame_printf("\n");
     }
     bool to_end = w->first + (f->rows - 1) * f->step == f->last_row;
-    printf("%s\n", to_end ? "    -- end --" : "    ...");
+    helper_frame_printf("%s\n", to_end ? "    -- end --" : "    ...");
     if (tr->count > NOTES_DRAWN_MAX)
-        printf("(the first %d of %zu notes drawn)\n", NOTES_DRAWN_MAX, tr->count);
+        helper_frame_printf("(the first %d of %zu notes drawn)\n", NOTES_DRAWN_MAX, tr->count);
 
     char at[32];
     helper_notes_position(f, w->first + f->cursor_row * f->step, at, sizeof(at));
-    printf("\nCursor %s, lane %u: ", at, s->cursor.lane + 1);
+    helper_frame_printf("\nCursor %s, lane %u: ", at, s->cursor.lane + 1);
     if (!f->at.id) {
-        printf("empty\n");
+        helper_frame_printf("empty\n");
     } else {
         const DataSeqEvent *ev = &f->at;
         char name[8];
         helper_note_name(ev->number, name, sizeof(name));
         helper_notes_length_text(ev->length ? ev->length : 1, f->step, length,
                                  sizeof(length));
-        printf("%s, velocity %d, length %s", name, (int)ev->value, length);
+        helper_frame_printf("%s, velocity %d, length %s", name, (int)ev->value, length);
         if (ev->start % f->step)
-            printf(", %u ticks after the row", ev->start % f->step);
-        printf("\n");
+            helper_frame_printf(", %u ticks after the row", ev->start % f->step);
+        helper_frame_printf("\n");
     }
-    printf("\nq2w3er5t6y7u i9o0p note  hjkl move  J/K jump  g/G first/last  </> octave\n"
-           "[/] steps a beat  ;/' jump  -/+ velocity  ,/. length  x delete  f follow\n"
-           "SPACE launch / stop  \" jump after notes  Tab actions  m mark  ` marks  ESC back\n");
-    printf("\nMessages:\n");
+    helper_frame_printf(
+        "\nq2w3er5t6y7u i9o0p note  hjkl move  J/K jump  g/G first/last  </> octave\n"
+        "[/] steps a beat  ;/' jump  -/+ velocity  ,/. length  x/BS delete  f follow\n"
+        "SPACE launch / stop  Tab actions  m mark  ` marks  ESC back\n"
+        "\" jump after notes  : jump after deletes (BS up)  z undo  Z redo\n");
+    helper_frame_printf("\nMessages:\n");
     if (msg[0])
-        printf("%s\n", msg);
+        helper_frame_printf("%s\n", msg);
 }
 
 static void helper_notes_launch_stop(UI_LAYER *ui_layer, const NOTES_VIEW *view, char *msg,
@@ -855,6 +957,9 @@ static ViewNext helper_notes_key(UI_LAYER *ui_layer, UI_STATE *state, NOTES_VIEW
     case '"':
         tr->enter_jumps = !tr->enter_jumps;
         break;
+    case ':':
+        tr->delete_jumps = !tr->delete_jumps;
+        break;
     case '-':
     case '+':
     case '=':
@@ -870,7 +975,7 @@ static ViewNext helper_notes_key(UI_LAYER *ui_layer, UI_STATE *state, NOTES_VIEW
     case '\b':
     case 127:
         what = "Delete";
-        result = ui_nav_note_session_delete(ui_layer, s);
+        result = ui_nav_tracker_delete(ui_layer, tr, input != 'x');
         break;
     case ' ':
         helper_notes_launch_stop(ui_layer, view, msg, cap);
@@ -878,6 +983,10 @@ static ViewNext helper_notes_key(UI_LAYER *ui_layer, UI_STATE *state, NOTES_VIEW
     case 'f':
         s->follow = !s->follow;
         break;
+    case 'z':
+    case 'Z':
+        helper_history_key(ui_layer, input == 'Z', msg, cap);
+        return VIEW_STAY;
     }
     if (result != DATA_ACTION_OK)
         helper_action_result_msg(result, what, msg, cap);
@@ -968,11 +1077,11 @@ static void helper_action_view_render(UI_LAYER *ui_layer, const ACTION_VIEW *vie
     const ACTION_LIST *list = &view->lists[view->shown];
     UI_NAV_CONTEXT_INFO info;
     if (ui_nav_context_info_get(ui_layer, list->context, &info))
-        printf("----| Actions: %s |----\n\n", info.name);
+        helper_frame_printf("----| Actions: %s |----\n\n", info.name);
     else
-        printf("----| Actions |----\n\n");
+        helper_frame_printf("----| Actions |----\n\n");
     if (list->count == 0)
-        printf("(no actions)\n");
+        helper_frame_printf("(no actions)\n");
 
     char names[UI_NAV_CONTEXT_ACTIONS_MAX][64];
     int name_w = 0;
@@ -992,23 +1101,25 @@ static void helper_action_view_render(UI_LAYER *ui_layer, const ACTION_VIEW *vie
     for (size_t i = 0; i < list->count; i++) {
         const DataAction *action = &list->actions[i].action;
         const char *tip = action->tooltip ? action->tooltip : "";
-        printf("%s  %c  %-*s  %.*s%s\n", action->enabled ? "" : "\e[2m", list->keys[i], name_w,
-               names[i], tip_cols > 0 ? helper_text_fit(tip, tip_cols) : 0, tip,
-               action->enabled ? "" : "\e[22m");
+        helper_frame_printf("%s  %c  %-*s  %.*s%s\n", action->enabled ? "" : "\e[2m", list->keys[i],
+                            name_w, names[i], tip_cols > 0 ? helper_text_fit(tip, tip_cols) : 0,
+                            tip, action->enabled ? "" : "\e[22m");
     }
 
-    printf("\n");
+    helper_frame_printf("\n");
     for (size_t d = 0; d < ACTION_LISTS_COUNT; d++) {
         if (!helper_action_view_can_show(view, d) ||
             !ui_nav_context_info_get(ui_layer, view->lists[d].context, &info))
             continue;
         bool shown = d == view->shown;
-        printf("%s%zu %s%s   ", shown ? "\e[7m" : "", d, info.name, shown ? "\e[27m" : "");
+        helper_frame_printf("%s%zu %s%s   ", shown ? "\e[7m" : "", d, info.name,
+                            shown ? "\e[27m" : "");
     }
-    printf("\n\nPick an action with its letter, another list with 0-9, Tab or ESC back\n");
-    printf("\nMessages:\n");
+    helper_frame_printf(
+        "\n\nPick an action with its letter, another list with 0-9, Tab or ESC back\n");
+    helper_frame_printf("\nMessages:\n");
     if (msg[0])
-        printf("%s\n", msg);
+        helper_frame_printf("%s\n", msg);
 }
 
 // one frame of the action view, as helper_list_session_frame, over the lists
@@ -1075,9 +1186,9 @@ static void helper_context_path(UI_LAYER *ui_layer, ContextId context, char *out
 // a row per mark, the one you are in highlighted, its path cut to the terminal's width
 static void helper_marks_view_render(UI_LAYER *ui_layer, const ContextId *marks, size_t count,
                                      ContextId here, const char *msg) {
-    printf("----| Marks |----\n\n");
+    helper_frame_printf("----| Marks |----\n\n");
     if (count == 0)
-        printf("(no marks)\n");
+        helper_frame_printf("(no marks)\n");
 
     const char *names[MARKS_MAX];
     int name_w = 0;
@@ -1096,13 +1207,15 @@ static void helper_marks_view_render(UI_LAYER *ui_layer, const ContextId *marks,
         char path[256];
         helper_context_path(ui_layer, marks[i], path, sizeof(path));
         bool at = marks[i] == here;
-        printf("%s%zu  %-*s%s  %.*s\n", at ? "\e[7m" : "", i + 1, name_w, names[i],
-               at ? "\e[27m" : "", path_cols > 0 ? helper_text_fit(path, path_cols) : 0, path);
+        helper_frame_printf("%s%zu  %-*s%s  %.*s\n", at ? "\e[7m" : "", i + 1, name_w, names[i],
+                            at ? "\e[27m" : "",
+                            path_cols > 0 ? helper_text_fit(path, path_cols) : 0, path);
     }
-    printf("\nJump to a mark with 1-9, m marks or unmarks where you are, ` or ESC back\n");
-    printf("\nMessages:\n");
+    helper_frame_printf(
+        "\nJump to a mark with 1-9, m marks or unmarks where you are, ` or ESC back\n");
+    helper_frame_printf("\nMessages:\n");
     if (msg[0])
-        printf("%s\n", msg);
+        helper_frame_printf("%s\n", msg);
 }
 
 // one frame of the marks view, as helper_list_session_frame. here is where the
@@ -1138,7 +1251,7 @@ static ViewNext helper_marks_view_frame(UI_LAYER *ui_layer, UI_STATE *state, Con
 static void helper_program_destroy(UI_LAYER* ui_layer, UI_STATE** states, size_t states_capacity){
     ui_layer_destroy(ui_layer, states, states_capacity);
 
-    printf("\nCleaned everything, closing the up\n");
+    printf("\nCleaned everything, closing the app\n");
     disableRawMode();
 }
 
@@ -1258,8 +1371,7 @@ int main() {
                                    &notes_view, &modes};
 
     while (1) {
-        // erase the terminal
-        printf("\033[2J\033[H");
+        helper_frame_begin();
 
         // update the ui_layer - it updates the data underneath
         ui_layer_update_cycle(ui_layer);
@@ -1286,7 +1398,7 @@ int main() {
             ui_layer, state_main, state_main_context_current, UI_PURPOSE_HOVERED,
             (UiStalePolicy){.mode = UI_STALE_PREV_SIBLING});
 
-        printf("\e[22m");
+        helper_frame_printf("\e[22m");
         // a view other than the main one owns the whole frame; it runs after
         // the update cycle above, so it always draws the data as it is now
         size_t mode = helper_mode_top(&modes);
@@ -1322,7 +1434,7 @@ int main() {
         UI_NAV_CONTEXT_INFO state_main_current_info;
         if (ui_nav_context_info_get(ui_layer, state_main_context_current,
                                     &state_main_current_info)) {
-            printf("----| %s |----\n\n", state_main_current_info.name);
+            helper_frame_printf("----| %s |----\n\n", state_main_current_info.name);
 
             // the window of children that fits on screen around the hovered
             // one. The builder owns the hidden/limit geometry, so all that is
@@ -1340,7 +1452,7 @@ int main() {
                                state_main_context_current, &slice);
 
             if (slice.more_before)
-                printf("-...-\n");
+                helper_frame_printf("-...-\n");
             for (size_t row = 0; row < slice.count; row++) {
                 ContextId child = ui_layer_context_child_at(
                     ui_layer, state_main_context_current, slice.items[row]);
@@ -1348,25 +1460,26 @@ int main() {
                 if (!ui_nav_context_info_get(ui_layer, child, &child_info))
                     continue;
                 if (row == slice.cursor_slot)
-                    printf(">%s", child_info.name);
+                    helper_frame_printf(">%s", child_info.name);
                 else
-                    printf("%s", child_info.name);
+                    helper_frame_printf("%s", child_info.name);
                 if (child_info.latency > 0)
-                    printf(" (latency %u)", child_info.latency);
-                child_info.value ? printf(" --- %s\n", child_info.value)
-                                 : printf("\n");
+                    helper_frame_printf(" (latency %u)", child_info.latency);
+                child_info.value ? helper_frame_printf(" --- %s\n", child_info.value)
+                                 : helper_frame_printf("\n");
             }
             if (slice.more_after)
-                printf("-...-\n");
+                helper_frame_printf("-...-\n");
         }
 
         // system messages
-        printf("\nNavigate with h,j,k,l.\nChange param values with -/+.\n"
-               "Open actions with Tab. Edit a clip's notes with e\n"
-               "Mark where you are with m, see the marks with `\n");
-        printf("\nMessages:\n");
+        helper_frame_printf("\nNavigate with h,j,k,l.\nChange param values with -/+.\n"
+                            "Open actions with Tab. Edit a clip's notes with e\n"
+                            "Mark where you are with m, see the marks with `\n"
+                            "Undo with z, redo with Z\n");
+        helper_frame_printf("\nMessages:\n");
         if (action_status_msg[0])
-            printf("%s\n", action_status_msg);
+            helper_frame_printf("%s\n", action_status_msg);
 
         // get user inputs - or draw again when the data changed what is shown
         int input = helper_input_wait(&views_sync);
@@ -1437,6 +1550,11 @@ int main() {
                              "Notes: hover a clip or go into one.");
                 break;
             }
+            case 'z':
+            case 'Z':
+                helper_history_key(ui_layer, input == 'Z', action_status_msg,
+                                   sizeof(action_status_msg));
+                break;
             case 'q':
                 exit = 1;
                 break;

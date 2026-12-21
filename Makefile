@@ -27,7 +27,7 @@ CLAP_EXT_C = contexts/clap_ext/clap_ext_preset_load.c contexts/clap_ext/clap_ext
 #the clap scanner's sources - plugin code that runs out of the app's process
 SCAN_C = contexts/clap_scan.c contexts/clap_ext/clap_ext_preset_factory.c
 #util functions
-UTIL_FUNCS = util_funcs/wav_funcs.c util_funcs/math_funcs.c util_funcs/string_funcs.c util_funcs/ring_buffer.c util_funcs/log_funcs.c util_funcs/osc_wavelookup.c util_funcs/uniform_buffer.c util_funcs/midi_buf.c util_funcs/path_funcs.c util_funcs/hash_table.c util_funcs/intern_table.c util_funcs/tree_index.c util_funcs/json.c
+UTIL_FUNCS = util_funcs/wav_funcs.c util_funcs/math_funcs.c util_funcs/string_funcs.c util_funcs/ring_buffer.c util_funcs/log_funcs.c util_funcs/osc_wavelookup.c util_funcs/uniform_buffer.c util_funcs/midi_buf.c util_funcs/path_funcs.c util_funcs/hash_table.c util_funcs/intern_table.c util_funcs/tree_index.c util_funcs/json.c util_funcs/history.c
 #the audio engine, knows no backend
 ENGINE = engine/graph.c engine/transport.c engine/midi_clock.c
 #the audio backend (backend/audio_backend.h), one picked here
@@ -38,7 +38,7 @@ WINDOW_LIBS = -lX11
 #WINDOW = window/null_window.c
 #WINDOW_LIBS =
 #additional sources
-SRC = $(UTIL_FUNCS) $(ENGINE) $(BACKEND) $(WINDOW) contexts/sampler.c contexts/plugins.c contexts/clap_plugins.c contexts/context_control.c app_data.c settings.c app_intrf.c ui_layer.c ui_windowing.c ui_nav.c contexts/params.c contexts/param_config.c contexts/synth.c contexts/sequencer.c song.c $(JALV_C) $(CLAP_EXT_C)
+SRC = $(UTIL_FUNCS) $(ENGINE) $(BACKEND) $(WINDOW) contexts/sampler.c contexts/plugins.c contexts/clap_plugins.c contexts/context_control.c app_data.c app_undo.c settings.c app_intrf.c ui_layer.c ui_windowing.c ui_nav.c contexts/params.c contexts/param_config.c contexts/synth.c contexts/sequencer.c song.c $(JALV_C) $(CLAP_EXT_C)
 
 #Remote dir for the source code
 PI_DIR = ~/Audio/Source/smp_groovebox/

@@ -19,18 +19,19 @@ uint64_t str_hash_fnv1a64(const char *s) {
     return h;
 }
 
+static bool num_used(uint32_t num, const uint32_t *used, size_t used_count) {
+    for (size_t i = 0; i < used_count; i++)
+        if (used[i] == num)
+            return true;
+    return false;
+}
+
 uint32_t str_numbered_name(char *out, size_t cap, const char *name,
-                           const uint32_t *used, size_t used_count,
-                           size_t *name_at) {
-    // the lowest number none of used has
-    uint32_t num = 1;
-    for (bool taken = true; taken;) {
-        taken = false;
-        for (size_t i = 0; i < used_count && !taken; i++)
-            taken = used[i] == num;
-        if (taken)
-            num++;
-    }
+                           uint32_t num, const uint32_t *used,
+                           size_t used_count, size_t *name_at) {
+    if (num == 0 || num_used(num, used, used_count))
+        for (num = 1; num_used(num, used, used_count); num++)
+            ;
     size_t at = 0;
     if (out && cap > 0) {
         int len = num > 1 ? snprintf(out, cap, "%u ", (unsigned)num) : 0;

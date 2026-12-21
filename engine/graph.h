@@ -158,6 +158,8 @@ int graph_plan_update(GRAPH *graph);
 // whether a cycle has run the newest plan through, and the MIDI edges dropped
 // up to it have ended their notes. True without a plan
 bool graph_plan_ran(const GRAPH *graph);
+// how many cycles ran a plan through, wraps
+unsigned int graph_cycles(const GRAPH *graph);
 
 // as of the newest plan: the node latencies and the edges' compensation delays
 // summed along each path from `from`, a capture node's output, to `to`, a

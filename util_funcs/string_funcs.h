@@ -11,11 +11,12 @@
 uint64_t str_hash_fnv1a64(const char *s);
 
 // a display name told apart from loaded ones of the same name: used holds the
-// numbers those have. Writes name for the lowest free number 1, "<num> name"
-// for one above. Returns the number, *name_at = where name starts in out
+// numbers those have. num 0 or a used one: the lowest free. Writes name for
+// number 1, "<num> name" for one above. Returns the number, *name_at = where
+// name starts in out
 uint32_t str_numbered_name(char *out, size_t cap, const char *name,
-                           const uint32_t *used, size_t used_count,
-                           size_t *name_at);
+                           uint32_t num, const uint32_t *used,
+                           size_t used_count, size_t *name_at);
 
 // the first len bytes of src (UTF-8, need not be NUL terminated) into out, NUL
 // terminated. When they do not fit in cap the cut never splits a character.
