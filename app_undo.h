@@ -81,6 +81,16 @@ void app_undo_backend_link(APP_UNDO *undo, uint64_t key_a, uint64_t key_b);
 // after the change
 void app_undo_notes(APP_UNDO *undo, uint32_t clip_uid,
                     const SEQ_TOUCHED *touched, size_t count);
-// a track or a clip, with all it holds: before its Remove, or after its Add
-// with added - it was not there before
+// a track, a clip or a plugin, with all it holds: before its Remove, or after
+// its Add with added - it was not there before
 void app_undo_existence(APP_UNDO *undo, UNDO_OWNER owner, bool added);
+
+typedef struct _undo_state {
+    void *image;
+    size_t size;
+} UNDO_STATE;
+// a plugin's state around a preset load: taken before it, then recorded when
+// it loaded - freed either way
+UNDO_STATE app_undo_state_take(APP_UNDO *undo, UNDO_OWNER owner);
+void app_undo_state(APP_UNDO *undo, UNDO_OWNER owner, UNDO_STATE state,
+                    bool loaded);

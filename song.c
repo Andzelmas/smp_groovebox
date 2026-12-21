@@ -937,22 +937,6 @@ static void song_ids_add(SONG_IDS *ids, int64_t id, SONG_OWNER owner) {
     ids->plugins[ids->plugin_count++] = (SONG_LOADED){.id = id, .owner = owner};
 }
 
-static void *song_lv2_find(PLUG_INFO *plug_data, uint32_t uid) {
-    for (unsigned int i = 0;; i++) {
-        void *plug = plug_plugin_return(plug_data, i);
-        if (!plug || plug_plugin_uid(plug) == uid)
-            return plug;
-    }
-}
-
-static void *song_clap_find(CLAP_PLUG_INFO *plug_data, uint32_t uid) {
-    for (unsigned int i = 0;; i++) {
-        void *plug = clap_plug_plugin_return(plug_data, i);
-        if (!plug || clap_plug_plugin_uid(plug) == uid)
-            return plug;
-    }
-}
-
 static void song_state_failed(const char *file, const JSON_VAL *entry,
                               const char *name) {
     log_append_logfile("song: %s:%u: the state of %s did not load, it is at "
@@ -991,11 +975,12 @@ static void song_plugin_load(const SONG *song, const JSON_VAL *entry,
                            file, json_line(entry), identity ? identity : "?");
         return;
     }
-    uint32_t uid = lv2 ? plug_load_and_activate(item)
-                       : clap_plug_load_and_activate(item);
+    uint32_t uid =
+        lv2 ? plug_load_and_activate(item, 0, 0, PLUG_PLACE_END)
+            : clap_plug_load_and_activate(item, 0, 0, CLAP_PLUG_PLACE_END);
     void *plug = !uid  ? NULL
-                 : lv2 ? song_lv2_find(m->lv2, uid)
-                       : song_clap_find(m->clap, uid);
+                 : lv2 ? plug_plugin_find_uid(m->lv2, uid)
+                       : clap_plug_plugin_find_uid(m->clap, uid);
     if (!plug) {
         log_append_logfile("song: %s:%u: plugin %s could not be loaded, "
                            "skipped with its edges\n",

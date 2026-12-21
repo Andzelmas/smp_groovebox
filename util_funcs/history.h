@@ -31,6 +31,10 @@ typedef struct _history_kind {
     // it the newer is dropped
     void *(*merge)(void *user_data, const void *older, size_t older_size,
                    const void *newer, size_t newer_size, size_t *out_size);
+    // optional: whether target still holds image, asked at a step's end.
+    // Without it a new capture is compared with image
+    bool (*holds)(void *user_data, const void *target, size_t target_size,
+                  const void *image, size_t size);
     // a changed record whose target the top step already holds merges into
     // it: a knob turn is one step
     bool coalesce;

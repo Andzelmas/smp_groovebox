@@ -1099,8 +1099,14 @@ static size_t plugin_preset_args(DataActionType type, DataListId list,
     return 1;
 }
 
-// a module's preset load result: 0 loaded, -2 no preset has the key any more
-static DataActionResult plugin_preset_loaded(int loaded) {
+// a preset loaded through a module's load, an undo step when it did
+static DataActionResult
+plugin_preset_load(void *root_user_data, UNDO_OWNER owner, void *plug,
+                   uint64_t key, int (*load)(void *plug, uint64_t key)) {
+    APP_UNDO *undo = app_undo_of(root_user_data);
+    UNDO_STATE state = app_undo_state_take(undo, owner);
+    int loaded = load(plug, key);
+    app_undo_state(undo, owner, state, loaded == 0);
     if (loaded == -2)
         return DATA_ACTION_ERR_STALE; // the preset list changed since the pick
     return loaded == 0 ? DATA_ACTION_OK : DATA_ACTION_ERR_DATA;
@@ -1166,9 +1172,12 @@ static DataActionResult lv2_plugin_action_do(void *user_data,
     (void)out_new; // no action creates anything
     if (!req || !user_data)
         return DATA_ACTION_ERR_INVALID;
-    if (req->type == DATA_ACTION_REMOVE)
+    const UNDO_OWNER owner = {DATA_NS_LV2_PLUG, plug_plugin_uid(user_data)};
+    if (req->type == DATA_ACTION_REMOVE) {
+        app_undo_existence(app_undo_of(root_user_data), owner, false);
         return plug_stop_and_remove_plug(user_data) != 0 ? DATA_ACTION_ERR_DATA
                                                          : DATA_ACTION_OK;
+    }
     if (req->type == DATA_ACTION_COMMAND)
         return plugin_gui_command(user_data, req->id, plug_plugin_gui_available,
                                   plug_plugin_gui_toggle);
@@ -1186,8 +1195,9 @@ static DataActionResult lv2_plugin_action_do(void *user_data,
     // also refuses a category row's value
     if (CTXID_NS(value) != DATA_LIST_NS_LV2_PRESET)
         return DATA_ACTION_ERR_INVALID;
-    return plugin_preset_loaded(
-        plug_plugin_preset_load(user_data, value & CTXID_LOCAL_MASK));
+    return plugin_preset_load(root_user_data, owner, user_data,
+                              value & CTXID_LOCAL_MASK,
+                              plug_plugin_preset_load);
 }
 // plug_plugin_name/_latency already match DataOps.name/latency
 static const DataOps lv2_plugin_ops = {
@@ -1302,7 +1312,6 @@ static DataActionResult lv2_plugins_action_do(void *user_data,
                                               void *root_user_data,
                                               const DataActionReq *req,
                                               ContextId *out_new) {
-    (void)root_user_data;
     PLUG_INFO *plug_data = (PLUG_INFO *)user_data;
     if (!plug_data || !req)
         return DATA_ACTION_ERR_INVALID;
@@ -1320,9 +1329,11 @@ static DataActionResult lv2_plugins_action_do(void *user_data,
     if (!found)
         return DATA_ACTION_ERR_STALE; // catalogue changed since the pick
 
-    uint32_t uid = plug_load_and_activate(found);
+    uint32_t uid = plug_load_and_activate(found, 0, 0, PLUG_PLACE_END);
     if (uid == 0)
         return DATA_ACTION_ERR_DATA;
+    app_undo_existence(app_undo_of(root_user_data),
+                       (UNDO_OWNER){DATA_NS_LV2_PLUG, uid}, true);
 
     if (out_new)
         *out_new = MAKE_ID(DATA_NS_LV2_PLUG, uid);
@@ -1398,10 +1409,14 @@ static DataActionResult clap_plugin_action_do(void *user_data,
     (void)out_new; // no action creates anything
     if (!req || !user_data)
         return DATA_ACTION_ERR_INVALID;
-    if (req->type == DATA_ACTION_REMOVE)
+    const UNDO_OWNER owner = {DATA_NS_CLAP_PLUG,
+                              clap_plug_plugin_uid(user_data)};
+    if (req->type == DATA_ACTION_REMOVE) {
+        app_undo_existence(app_undo_of(root_user_data), owner, false);
         return clap_plug_plug_stop_and_clean(user_data) != 0
                    ? DATA_ACTION_ERR_DATA
                    : DATA_ACTION_OK;
+    }
     if (req->type == DATA_ACTION_COMMAND)
         return plugin_gui_command(user_data, req->id,
                                   clap_plug_plugin_gui_available,
@@ -1423,8 +1438,8 @@ static DataActionResult clap_plugin_action_do(void *user_data,
     // also refuses a category row's value
     if (CTXID_NS(value) != DATA_LIST_NS_CLAP_PRESET)
         return DATA_ACTION_ERR_INVALID;
-    return plugin_preset_loaded(
-        clap_plug_preset_load(user_data, value & CTXID_LOCAL_MASK));
+    return plugin_preset_load(root_user_data, owner, user_data,
+                              value & CTXID_LOCAL_MASK, clap_plug_preset_load);
 }
 // clap_plug_plugin_name/_latency already match DataOps.name/latency
 static const DataOps clap_plugin_ops = {
@@ -1541,7 +1556,6 @@ static DataActionResult clap_plugins_action_do(void *user_data,
                                                void *root_user_data,
                                                const DataActionReq *req,
                                                ContextId *out_new) {
-    (void)root_user_data;
     CLAP_PLUG_INFO *plug_data = (CLAP_PLUG_INFO *)user_data;
     if (!plug_data || !req)
         return DATA_ACTION_ERR_INVALID;
@@ -1559,9 +1573,12 @@ static DataActionResult clap_plugins_action_do(void *user_data,
     if (!found)
         return DATA_ACTION_ERR_STALE; // catalogue changed since the pick
 
-    uint32_t uid = clap_plug_load_and_activate(found);
+    uint32_t uid =
+        clap_plug_load_and_activate(found, 0, 0, CLAP_PLUG_PLACE_END);
     if (uid == 0)
         return DATA_ACTION_ERR_DATA;
+    app_undo_existence(app_undo_of(root_user_data),
+                       (UNDO_OWNER){DATA_NS_CLAP_PLUG, uid}, true);
 
     if (out_new)
         *out_new = MAKE_ID(DATA_NS_CLAP_PLUG, uid);
@@ -2277,23 +2294,11 @@ static const char *owner_label(APP_INFO *app_data, uint64_t owner_tag,
                                uint64_t owner_uid) {
     switch ((unsigned)owner_tag) {
     case DATA_NS_LV2_PLUG:
-        for (unsigned int i = 0;; i++) {
-            void *plug = plug_plugin_return(app_data->plug_data, i);
-            if (!plug)
-                break;
-            if (plug_plugin_uid(plug) == (uint32_t)owner_uid)
-                return plug_plugin_name(plug);
-        }
-        break;
+        return plug_plugin_name(
+            plug_plugin_find_uid(app_data->plug_data, (uint32_t)owner_uid));
     case DATA_NS_CLAP_PLUG:
-        for (unsigned int i = 0;; i++) {
-            void *plug = clap_plug_plugin_return(app_data->clap_plug_data, i);
-            if (!plug)
-                break;
-            if (clap_plug_plugin_uid(plug) == (uint32_t)owner_uid)
-                return clap_plug_plugin_name(plug);
-        }
-        break;
+        return clap_plug_plugin_name(clap_plug_plugin_find_uid(
+            app_data->clap_plug_data, (uint32_t)owner_uid));
     case DATA_NS_SYNTH_OSC:
         for (unsigned int i = 0;; i++) {
             void *osc = synth_osc_return(app_data->synth_data, i);
@@ -2882,6 +2887,17 @@ static void app_undo_restored(void *arg, UNDO_OWNER owner) {
         app_param_config_sync(app_data,
                               seq_clip_params(seq, seq_clip_find_uid(seq, uid)),
                               PARAM_CONFIG_KIND_SEQ_CLIP, "", true);
+    else if (owner.tag == DATA_NS_LV2_PLUG) {
+        void *plug = plug_plugin_find_uid(app_data->plug_data, uid);
+        app_param_config_sync(app_data, plug_plugin_param_container(plug),
+                              PARAM_CONFIG_KIND_LV2, plug_plugin_uri(plug),
+                              true);
+    } else if (owner.tag == DATA_NS_CLAP_PLUG) {
+        void *plug = clap_plug_plugin_find_uid(app_data->clap_plug_data, uid);
+        app_param_config_sync(app_data, clap_plug_plugin_param_container(plug),
+                              PARAM_CONFIG_KIND_CLAP, clap_plug_plugin_id(plug),
+                              true);
+    }
 }
 
 static bool app_param_config_on(APP_INFO *app_data) {
@@ -3448,7 +3464,8 @@ static void app_param_container_update(APP_INFO *app_data,
 }
 
 // every params container. Sample, plugin, track and clip uids only grow, so
-// one above the newest seen is new; the synth's and Trk's were new in app_init
+// one above the newest seen is new - app_undo_restored takes one an undo adds
+// back; the synth's and Trk's were new in app_init
 static void app_param_containers_update(APP_INFO *app_data) {
     app_param_container_update(app_data,
                                transport_param_container(app_data->transport),

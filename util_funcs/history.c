@@ -203,6 +203,22 @@ static void step_reweigh(HISTORY *history, HISTORY_STEP *step) {
     history->bytes += step->bytes;
 }
 
+static bool record_unchanged(HISTORY *history, const HISTORY_RECORD *record) {
+    const HISTORY_KIND *kind = record->kind;
+    if (kind->holds)
+        return kind->holds(history->user_data, record->target,
+                           record->target_size, record->image,
+                           record->image_size);
+    size_t size = 0;
+    void *now =
+        kind->capture(history->user_data, record->target, record->target_size,
+                      record->image, record->image_size, &size);
+    bool same = now && size == record->image_size &&
+                memcmp(now, record->image, size) == 0;
+    free(now);
+    return same;
+}
+
 // the outermost end: what the open step keeps goes on the undo stack. A record
 // that cannot go into the top step stays in a step of its own
 static void history_commit(HISTORY *history) {
@@ -215,14 +231,7 @@ static void history_commit(HISTORY *history) {
     size_t kept = 0;
     for (size_t i = 0; i < open->count; i++) {
         HISTORY_RECORD *record = &open->records[i];
-        size_t size = 0;
-        void *now = record->kind->capture(
-            history->user_data, record->target, record->target_size,
-            record->image, record->image_size, &size);
-        bool same = now && size == record->image_size &&
-                    memcmp(now, record->image, size) == 0;
-        free(now);
-        if (same) {
+        if (record_unchanged(history, record)) {
             record_free(record);
             continue;
         }

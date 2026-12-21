@@ -60,6 +60,8 @@
 #define PLUG_USER_PRESET_SEP '/'
 // a state saved by plug_plugin_state_save, in its folder
 #define PLUG_STATE_FILE "state.ttl"
+// the subject of a state as text
+#define PLUG_STATE_URI "urn:smp-groovebox:state"
 // buffer cycles for ui, for example to get the buffer_size we midi_buf_size *
 // N_BUFFER_CYCLES
 #define N_BUFFER_CYCLES 4
@@ -313,8 +315,8 @@ typedef struct _plug_plug {
     unsigned int plug_instance_activated;
     // the instance id to link it to cx (slot index, reused)
     int id;
-    // monotonic per-module id, assigned at load, never reused. Identity for the
-    // context/ui layers (see plug_plugin_uid).
+    // monotonic per-module id, assigned at load. Identity for the context/ui
+    // layers (see plug_plugin_uid).
     uint32_t uid;
     // display name, owned by this struct, built once at load by
     // plug_load_and_activate() and handed out by plug_plugin_name()
@@ -543,6 +545,25 @@ static void plug_order_take(PLUG_INFO *plug_data, int id) {
                 sizeof(int) * (plug_data->order_count - i));
         return;
     }
+}
+
+static void plug_order_put(PLUG_INFO *plug_data, int id, unsigned int place) {
+    if (place > plug_data->order_count)
+        place = plug_data->order_count;
+    memmove(&plug_data->order[place + 1], &plug_data->order[place],
+            sizeof(int) * (plug_data->order_count - place));
+    plug_data->order[place] = id;
+    plug_data->order_count++;
+}
+
+// the uid of a plugin to load: a new one for 0, else the given one when it was
+// handed out and no loaded plugin has it. 0 when refused
+static uint32_t plug_uid_take(PLUG_INFO *plug_data, uint32_t uid) {
+    if (uid == 0)
+        return ++plug_data->next_plug_uid;
+    if (uid > plug_data->next_plug_uid || plug_plugin_find_uid(plug_data, uid))
+        return 0;
+    return uid;
 }
 
 static int plug_remove_plug(PLUG_INFO *plug_data, int id) {
@@ -1339,6 +1360,14 @@ static const void *plug_get_port_value(const char *port_symbol,
     return &(plug->state_port_value);
 }
 
+// the plugin's state now, with no folder for its files. NULL on failure
+static LilvState *plug_state_take(PLUG_PLUG *plug) {
+    return lilv_state_new_from_instance(
+        plug->plug, plug->plug_instance, &(plug->map), NULL, NULL, NULL, NULL,
+        plug_get_port_value, plug, LV2_STATE_IS_POD | LV2_STATE_IS_PORTABLE,
+        NULL);
+}
+
 // restore state into the plugin, paused. A state read before, so the pause
 // only covers the restore
 static void plug_state_restore(PLUG_PLUG *plug, const LilvState *state) {
@@ -1540,6 +1569,44 @@ int plug_plugin_state_load(void *plug, const char *dir) {
     return 0;
 }
 
+int plug_plugin_state_get(void *plug, void **data, size_t *size) {
+    PLUG_PLUG *cur_plug = (PLUG_PLUG *)plug;
+    if (!cur_plug || !cur_plug->plug_instance || !cur_plug->plug_data ||
+        !data || !size)
+        return -1;
+    LilvState *state = plug_state_take(cur_plug);
+    if (!state)
+        return -1;
+    char *text =
+        lilv_state_to_string(cur_plug->plug_data->lv_world, &(cur_plug->map),
+                             &(cur_plug->unmap), state, PLUG_STATE_URI, NULL);
+    lilv_state_free(state);
+    if (!text)
+        return -1;
+    *data = text;
+    *size = strlen(text) + 1;
+    return 0;
+}
+
+int plug_plugin_state_set(void *plug, const void *data, size_t size) {
+    PLUG_PLUG *cur_plug = (PLUG_PLUG *)plug;
+    const char *text = data;
+    if (!cur_plug || !cur_plug->plug_instance || !cur_plug->plug_data ||
+        !text || size == 0 || text[size - 1] != '\0')
+        return -1;
+    LilvState *state = lilv_state_new_from_string(cur_plug->plug_data->lv_world,
+                                                  &(cur_plug->map), text);
+    if (!state)
+        return -1;
+    const LilvNode *uri = lilv_state_get_plugin_uri(state);
+    bool its =
+        uri && lilv_node_equals(uri, lilv_plugin_get_uri(cur_plug->plug));
+    if (its)
+        plug_state_restore(cur_plug, state);
+    lilv_state_free(state);
+    return its ? 0 : -1;
+}
+
 int plug_read_ui_to_rt_messages(PLUG_INFO *plug_data) {
     // set the is_audio_thread to true so its false on [main-thread] and true on
     // [audio-thread]
@@ -1598,10 +1665,11 @@ int plug_read_rt_to_ui_messages(PLUG_INFO *plug_data) {
     return 0;
 }
 
-// build the display name into plug->name, numbered when a loaded plugin has
-// the same name. Called once when the plugin is loaded; plug_plugin_name()
-// just returns the stored string after.
-static void plug_set_display_name(PLUG_PLUG *plug) {
+// build the display name into plug->name, numbered num (see
+// plug_load_and_activate) when a loaded plugin has the same name. Called once
+// when the plugin is loaded; plug_plugin_name() just returns the stored string
+// after.
+static void plug_set_display_name(PLUG_PLUG *plug, uint32_t num) {
     if (!plug || !plug->plug || !plug->plug_data)
         return;
     LilvNode *name_node = lilv_plugin_get_name(plug->plug);
@@ -1615,7 +1683,7 @@ static void plug_set_display_name(PLUG_PLUG *plug) {
             used[used_count++] = other->name_num;
     }
     plug->name_num = str_numbered_name(plug->name, sizeof(plug->name), name,
-                                       used, used_count, &plug->name_at);
+                                       num, used, used_count, &plug->name_at);
     lilv_node_free(name_node);
 }
 
@@ -1938,7 +2006,8 @@ static void plug_gui_pick(PLUG_INFO *plug_data, PLUG_PLUG *plug) {
         lilv_node_as_string(lilv_ui_get_uri(plug->gui_ui)));
 }
 
-uint32_t plug_load_and_activate(void *plugin_item) {
+uint32_t plug_load_and_activate(void *plugin_item, uint32_t uid, uint32_t num,
+                                unsigned int place) {
     PLUGIN_LIST_ITEM *plugin_list_item = (PLUGIN_LIST_ITEM *)plugin_item;
     if (!plugin_list_item)
         return 0;
@@ -1970,12 +2039,15 @@ uint32_t plug_load_and_activate(void *plugin_item) {
 
     if (plug_id == -1 || plug_id >= MAX_INSTANCES)
         return 0;
+    uid = plug_uid_take(plug_data, uid);
+    if (uid == 0)
+        return 0;
 
     PLUG_PLUG *plug = &(plug_data->plugins[plug_id]);
     // assign the identity uid once, when the slot is claimed. Ports are
     // registered under it as their owner, so it has to exist before any of
     // them. A slot keeps its last uid until this reassigns it
-    plug->uid = ++plug_data->next_plug_uid;
+    plug->uid = uid;
     plug->pos_seq = 0;
 
     plug->plug = plugin;
@@ -2124,13 +2196,13 @@ uint32_t plug_load_and_activate(void *plugin_item) {
     plug->plug_instance_activated = 1;
     plug->plug_data = plug_data;
     // build the display name once, now that plug->plug and plug->id are set
-    plug_set_display_name(plug);
+    plug_set_display_name(plug, num);
     plug_gui_pick(plug_data, plug);
     // its first cycle already runs a plan with its ports
     graph_plan_update(plug_data->graph);
     // wait for the plugin to start processing
     context_sub_wait_for_start(plug_data->control_data, (void *)plug);
-    plug_data->order[plug_data->order_count++] = plug->id;
+    plug_order_put(plug_data, plug->id, place);
     plug_data->plugins_dirty = true;
 
     return plug->uid;
@@ -2142,6 +2214,14 @@ void *plug_plugin_return(PLUG_INFO *plug_data, unsigned int idx) {
     return (void *)&(plug_data->plugins[plug_data->order[idx]]);
 }
 
+void *plug_plugin_find_uid(PLUG_INFO *plug_data, uint32_t uid) {
+    void *plug;
+    for (unsigned int i = 0; (plug = plug_plugin_return(plug_data, i)); i++)
+        if (plug_plugin_uid(plug) == uid)
+            return plug;
+    return NULL;
+}
+
 const char *plug_plugin_name(void *plug) {
     PLUG_PLUG *cur_plug = (PLUG_PLUG *)plug;
     if (!cur_plug)
@@ -2150,6 +2230,13 @@ const char *plug_plugin_name(void *plug) {
         return NULL;
 
     return cur_plug->name;
+}
+
+uint32_t plug_plugin_num(void *plug) {
+    PLUG_PLUG *cur_plug = (PLUG_PLUG *)plug;
+    if (!cur_plug || !cur_plug->plug_instance)
+        return 0;
+    return cur_plug->name_num;
 }
 
 const char *plug_plugin_uri(void *plug) {
@@ -2783,10 +2870,7 @@ static int plug_reinstantiate(PLUG_INFO *plug_data, PLUG_PLUG *plug) {
         zix_ring_reset(plug->gui_ui_to_rt);
         zix_ring_reset(plug->gui_rt_to_ui);
     }
-    LilvState *state = lilv_state_new_from_instance(
-        plug->plug, plug->plug_instance, &(plug->map), NULL, NULL, NULL, NULL,
-        plug_get_port_value, plug, LV2_STATE_IS_POD | LV2_STATE_IS_PORTABLE,
-        NULL);
+    LilvState *state = plug_state_take(plug);
     // they hold the old instance, and requests made for it
     plug_workers_free(plug);
     if (plug->plug_instance_activated == 1) {

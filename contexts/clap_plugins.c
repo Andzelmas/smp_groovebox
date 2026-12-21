@@ -182,8 +182,8 @@ typedef struct _clap_plug_note_port {
 typedef struct _clap_plug_plug {
     int id; // plugin id on the clap_plug_info plugin array (slot index, reused)
 
-    // monotonic per-module id, assigned at load, never reused. Identity for the
-    // context/ui layers (see clap_plug_plugin_uid).
+    // monotonic per-module id, assigned at load. Identity for the context/ui
+    // layers (see clap_plug_plugin_uid).
     uint32_t uid;
     // display name, owned by this struct, built once at load by
     // clap_plug_load_and_activate() and handed out by clap_plug_plugin_name()
@@ -1664,6 +1664,27 @@ static void clap_plug_order_take(CLAP_PLUG_INFO *plug_data, int id) {
     }
 }
 
+static void clap_plug_order_put(CLAP_PLUG_INFO *plug_data, int id,
+                                unsigned int place) {
+    if (place > plug_data->order_count)
+        place = plug_data->order_count;
+    memmove(&plug_data->order[place + 1], &plug_data->order[place],
+            sizeof(int) * (plug_data->order_count - place));
+    plug_data->order[place] = id;
+    plug_data->order_count++;
+}
+
+// the uid of a plugin to load: a new one for 0, else the given one when it was
+// handed out and no loaded plugin has it. 0 when refused
+static uint32_t clap_plug_uid_take(CLAP_PLUG_INFO *plug_data, uint32_t uid) {
+    if (uid == 0)
+        return ++plug_data->next_plug_uid;
+    if (uid > plug_data->next_plug_uid ||
+        clap_plug_plugin_find_uid(plug_data, uid))
+        return 0;
+    return uid;
+}
+
 // clean the single plugin struct
 // before calling this the plug_inst_processing should be == 0
 static int clap_plug_plug_clean(CLAP_PLUG_INFO *plug_data, int plug_id) {
@@ -3058,6 +3079,17 @@ static bool clap_plug_state_file_load(CLAP_PLUG_PLUG *plug, const char *path,
     return loaded;
 }
 
+// clap_ext_state_save, a failure logged
+static bool clap_plug_state_take(CLAP_PLUG_PLUG *plug, uint32_t context,
+                                 void **data, size_t *size) {
+    if (clap_ext_state_save(plug->plug_inst, context, data, size))
+        return true;
+    context_sub_send_msg(plug->plug_data->control_data, (void *)plug->plug_data,
+                         clap_plug_return_is_audio_thread(),
+                         "%s did not save its state\n", plug->name);
+    return false;
+}
+
 // the plugin's state for context written as a host preset file at path, named
 // name
 static bool clap_plug_state_file_save(CLAP_PLUG_PLUG *plug, const char *path,
@@ -3065,12 +3097,8 @@ static bool clap_plug_state_file_save(CLAP_PLUG_PLUG *plug, const char *path,
     CLAP_PLUG_INFO *plug_data = plug->plug_data;
     void *data = NULL;
     size_t size = 0;
-    if (!clap_ext_state_save(plug->plug_inst, context, &data, &size)) {
-        context_sub_send_msg(plug_data->control_data, (void *)plug_data,
-                             clap_plug_return_is_audio_thread(),
-                             "%s did not save its state\n", plug->name);
+    if (!clap_plug_state_take(plug, context, &data, &size))
         return false;
-    }
     bool written =
         clap_ext_state_file_write(path, plug->plugin_id, name, data, size);
     free(data);
@@ -3103,6 +3131,28 @@ int clap_plug_state_load(void *plug, const char *path) {
                                    CLAP_STATE_CONTEXT_FOR_PROJECT))
         return -1;
     // as after a preset load
+    atomic_fetch_or(&cur_plug->requests, CLAP_PLUG_REQ_SYNC_VALUES);
+    return 0;
+}
+
+int clap_plug_state_get(void *plug, void **data, size_t *size) {
+    if (!clap_plug_state_available(plug) || !data || !size)
+        return -1;
+    return clap_plug_state_take((CLAP_PLUG_PLUG *)plug,
+                                CLAP_STATE_CONTEXT_FOR_PROJECT, data, size)
+               ? 0
+               : -1;
+}
+
+int clap_plug_state_set(void *plug, const void *data, size_t size) {
+    CLAP_PLUG_PLUG *cur_plug = (CLAP_PLUG_PLUG *)plug;
+    if (!clap_plug_state_available(plug) ||
+        !clap_ext_state_load(cur_plug->plug_inst,
+                             CLAP_STATE_CONTEXT_FOR_PROJECT, data, size))
+        return -1;
+    // now, so a value still queued for the plugin is followed by the state's.
+    // And later, for a plugin that loads async
+    clap_plug_params_sync_values(cur_plug);
     atomic_fetch_or(&cur_plug->requests, CLAP_PLUG_REQ_SYNC_VALUES);
     return 0;
 }
@@ -3273,10 +3323,11 @@ void *clap_plug_plugin_list_item_by_id(CLAP_PLUG_INFO *plug_data,
         plug_data, intern_find(&plug_data->clap_plugin_list.ids, id));
 }
 
-// build the display name into plug->name, numbered when a loaded plugin has
-// the same name. Called once when the plugin is loaded;
-// clap_plug_plugin_name() just returns the stored string after.
-static void clap_plug_set_display_name(CLAP_PLUG_PLUG *plug) {
+// build the display name into plug->name, numbered num (see
+// clap_plug_load_and_activate) when a loaded plugin has the same name. Called
+// once when the plugin is loaded; clap_plug_plugin_name() just returns the
+// stored string after.
+static void clap_plug_set_display_name(CLAP_PLUG_PLUG *plug, uint32_t num) {
     if (!plug || !plug->plug_data || !plug->plug_inst || !plug->plug_inst->desc)
         return;
     const char *name = plug->plug_inst->desc->name;
@@ -3291,7 +3342,7 @@ static void clap_plug_set_display_name(CLAP_PLUG_PLUG *plug) {
             used[used_count++] = other->name_num;
     }
     plug->name_num = str_numbered_name(plug->name, sizeof(plug->name), name,
-                                       used, used_count, &plug->name_at);
+                                       num, used, used_count, &plug->name_at);
 }
 
 // [main-thread] after init(): embedded if the plugin can use the host's
@@ -3314,7 +3365,8 @@ static ClapPlugGuiMode clap_plug_gui_mode_pick(CLAP_PLUG_PLUG *plug) {
     return CLAP_PLUG_GUI_NONE;
 }
 
-uint32_t clap_plug_load_and_activate(void *plugin_item) {
+uint32_t clap_plug_load_and_activate(void *plugin_item, uint32_t uid,
+                                     uint32_t num, unsigned int place) {
     PLUGIN_LIST_ITEM *plugin_list_item = (PLUGIN_LIST_ITEM *)plugin_item;
     if (!plugin_list_item)
         return 0;
@@ -3338,6 +3390,9 @@ uint32_t clap_plug_load_and_activate(void *plugin_item) {
     // plugin
     if (id < 0 || id >= MAX_INSTANCES)
         return 0;
+    uid = clap_plug_uid_take(plug_data, uid);
+    if (uid == 0)
+        return 0;
 
     CLAP_PLUG_PLUG *plug = &(plug_data->plugins[id]);
     // if id is in the possible range, clean the slot just in case its occupied
@@ -3346,7 +3401,7 @@ uint32_t clap_plug_load_and_activate(void *plugin_item) {
     // registered under it as their owner - and plugin code can ask for ports
     // from as early as init - so it has to exist before anything else runs.
     // A slot keeps its last uid until this reassigns it
-    plug->uid = ++plug_data->next_plug_uid;
+    plug->uid = uid;
     plug->node =
         graph_node_add(plug_data->graph, plug_data->owner_tag, plug->uid,
                        GRAPH_NODE_PLAIN, clap_plug_plugin_process_rt, plug);
@@ -3483,7 +3538,7 @@ uint32_t clap_plug_load_and_activate(void *plugin_item) {
 
     // build the display name once, now that plug->plug_inst and plug->id are
     // set
-    clap_plug_set_display_name(plug);
+    clap_plug_set_display_name(plug, num);
 
     plug->gui_mode = clap_plug_gui_mode_pick(plug);
     static const char *const gui_mode_names[] = {"none", "embedded",
@@ -3494,7 +3549,7 @@ uint32_t clap_plug_load_and_activate(void *plugin_item) {
     // start processing the plugin
     clap_plug_activate_start_processing((void *)plug);
 
-    plug_data->order[plug_data->order_count++] = plug->id;
+    clap_plug_order_put(plug_data, plug->id, place);
     plug_data->plugins_dirty = true;
 
     return plug->uid;
@@ -3504,6 +3559,15 @@ void *clap_plug_plugin_return(CLAP_PLUG_INFO *plug_data, unsigned int idx) {
     if (!plug_data || idx >= plug_data->order_count)
         return NULL;
     return (void *)&(plug_data->plugins[plug_data->order[idx]]);
+}
+
+void *clap_plug_plugin_find_uid(CLAP_PLUG_INFO *plug_data, uint32_t uid) {
+    void *plug;
+    for (unsigned int i = 0; (plug = clap_plug_plugin_return(plug_data, i));
+         i++)
+        if (clap_plug_plugin_uid(plug) == uid)
+            return plug;
+    return NULL;
 }
 
 const char *clap_plug_plugin_name(void *plug) {
@@ -3517,6 +3581,13 @@ const char *clap_plug_plugin_name(void *plug) {
         return NULL;
 
     return cur_plug->name;
+}
+
+uint32_t clap_plug_plugin_num(void *plug) {
+    CLAP_PLUG_PLUG *cur_plug = (CLAP_PLUG_PLUG *)plug;
+    if (!cur_plug || !cur_plug->plug_entry)
+        return 0;
+    return cur_plug->name_num;
 }
 
 const char *clap_plug_plugin_id(void *plug) {

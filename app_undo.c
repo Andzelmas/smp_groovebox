@@ -3,6 +3,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+// how long a plugin's state waits for the graph, over two cycles of 2048
+#define UNDO_CYCLES_WAIT_MS 100
 
 struct _app_undo {
     UNDO_MODULES modules;
@@ -74,6 +78,58 @@ static bool match_params(void *arg, UNDO_OWNER owner, PRM_CONTAIN *params) {
     return true;
 }
 
+// what a restore calls of the two plugin modules
+typedef struct {
+    uint32_t (*num)(void *plug);
+    const char *(*name)(void *plug);
+    // the URI or the CLAP id
+    const char *(*identity)(void *plug);
+    PRM_CONTAIN *(*params)(void *plug);
+    int (*state_get)(void *plug, void **data, size_t *size);
+    int (*state_set)(void *plug, const void *data, size_t size);
+    uint32_t (*load)(void *item, uint32_t uid, uint32_t num,
+                     unsigned int place);
+    int (*remove)(void *plug);
+} PLUGIN_OPS;
+
+static const PLUGIN_OPS lv2_ops = {
+    .num = plug_plugin_num,
+    .name = plug_plugin_name,
+    .identity = plug_plugin_uri,
+    .params = plug_plugin_param_container,
+    .state_get = plug_plugin_state_get,
+    .state_set = plug_plugin_state_set,
+    .load = plug_load_and_activate,
+    .remove = plug_stop_and_remove_plug,
+};
+
+static const PLUGIN_OPS clap_ops = {
+    .num = clap_plug_plugin_num,
+    .name = clap_plug_plugin_name,
+    .identity = clap_plug_plugin_id,
+    .params = clap_plug_plugin_param_container,
+    .state_get = clap_plug_state_get,
+    .state_set = clap_plug_state_set,
+    .load = clap_plug_load_and_activate,
+    .remove = clap_plug_plug_stop_and_clean,
+};
+
+// NULL for an owner that is no plugin
+static const PLUGIN_OPS *plugin_ops(const UNDO_MODULES *m, uint64_t tag) {
+    if (tag == m->lv2_tag)
+        return &lv2_ops;
+    return tag == m->clap_tag ? &clap_ops : NULL;
+}
+
+// the plugin owner names, NULL when it is gone or owner is no plugin
+static void *plugin_find(const UNDO_MODULES *m, UNDO_OWNER owner) {
+    if (owner.tag == m->lv2_tag)
+        return plug_plugin_find_uid(m->lv2, (uint32_t)owner.uid);
+    if (owner.tag == m->clap_tag)
+        return clap_plug_plugin_find_uid(m->clap, (uint32_t)owner.uid);
+    return NULL;
+}
+
 // owner's params through its kind's own lookup, NULL when it is gone
 static PRM_CONTAIN *owner_params(const UNDO_MODULES *m, UNDO_OWNER owner) {
     if (owner.tag == m->trk.tag && owner.uid == m->trk.uid)
@@ -81,22 +137,15 @@ static PRM_CONTAIN *owner_params(const UNDO_MODULES *m, UNDO_OWNER owner) {
     if (owner.uid > UINT32_MAX)
         return NULL;
     uint32_t uid = (uint32_t)owner.uid;
-    void *plug;
+    void *plug = plugin_find(m, owner);
+    if (plug)
+        return plugin_ops(m, owner.tag)->params(plug);
     if (owner.tag == m->seq_track_tag) {
         int track = seq_track_find_uid(m->seq, uid);
         return track >= 0 ? seq_track_params(m->seq, track) : NULL;
     } else if (owner.tag == m->seq_clip_tag) {
         int clip = seq_clip_find_uid(m->seq, uid);
         return clip >= 0 ? seq_clip_params(m->seq, clip) : NULL;
-    } else if (owner.tag == m->lv2_tag) {
-        for (unsigned int i = 0; (plug = plug_plugin_return(m->lv2, i)); i++)
-            if (plug_plugin_uid(plug) == uid)
-                return plug_plugin_param_container(plug);
-    } else if (owner.tag == m->clap_tag) {
-        for (unsigned int i = 0; (plug = clap_plug_plugin_return(m->clap, i));
-             i++)
-            if (clap_plug_plugin_uid(plug) == uid)
-                return clap_plug_plugin_param_container(plug);
     } else if (owner.tag == m->synth_osc_tag) {
         size_t count = synth_return_osc_num(m->synth);
         for (unsigned int i = 0; i < count; i++) {
@@ -600,6 +649,18 @@ static uint64_t r_u64(IMAGE_R *r) {
     return v;
 }
 
+// the next n bytes where they are, NULL past the image
+static const void *r_bytes(IMAGE_R *r, uint64_t n) {
+    if (r->failed || n > r->left) {
+        r->failed = true;
+        return NULL;
+    }
+    const void *bytes = r->at;
+    r->at += n;
+    r->left -= (size_t)n;
+    return bytes;
+}
+
 // a string with its NUL, NULL past the image
 static const char *r_str(IMAGE_R *r) {
     const unsigned char *nul = r->failed ? NULL : memchr(r->at, '\0', r->left);
@@ -607,20 +668,19 @@ static const char *r_str(IMAGE_R *r) {
         r->failed = true;
         return NULL;
     }
-    const char *s = (const char *)r->at;
-    size_t n = (size_t)(nul - r->at) + 1;
-    r->at += n;
-    r->left -= n;
-    return s;
+    return r_bytes(r, (uint64_t)(nul - r->at) + 1);
 }
 
-// EXISTENCE: target is the owner, a track or a clip. The image is a byte,
-// EXIST_ABSENT, or EXIST_PRESENT and the item:
-//   track: place, item, clip count and per clip its uid and item, edge
-//          count and per edge the key of the owner's port and of its peer
-//   clip:  its track's uid, place, item
-//   item:  num, named and the name when it is, the kept params' count and
-//          per param its key and raw value; a clip's notes count and notes
+// EXISTENCE: target is the owner, a track, a clip or a plugin. The image is a
+// byte, EXIST_ABSENT, or EXIST_PRESENT and the item:
+//   track:  place, item, clip count and per clip its uid and item, edges
+//   clip:   its track's uid, place, item
+//   plugin: place, num, its URI or CLAP id, what PLUGIN STATE holds, edges
+//   item:   num, named and the name when it is, params; a clip's notes count
+//           and notes
+//   params: the kept ones' count and per param its key and raw value
+//   edges:  their count and per edge the key of the owner's port and of its
+//           peer
 // Counts, places, nums and uids are uint32_t
 enum { EXIST_ABSENT = 0, EXIST_PRESENT };
 
@@ -629,7 +689,8 @@ static bool exist_target_read(const UNDO_MODULES *m, const void *target,
     if (size != sizeof(*out))
         return false;
     memcpy(out, target, sizeof(*out));
-    return (out->tag == m->seq_track_tag || out->tag == m->seq_clip_tag) &&
+    return (out->tag == m->seq_track_tag || out->tag == m->seq_clip_tag ||
+            plugin_ops(m, out->tag)) &&
            out->uid != 0 && out->uid <= UINT32_MAX;
 }
 
@@ -760,26 +821,15 @@ static unsigned int clip_place(SEQUENCER *seq, int track, int clip) {
     return place;
 }
 
-static void exist_track_write(IMAGE_W *w, const UNDO_MODULES *m, int track) {
-    SEQUENCER *seq = m->seq;
-    uint32_t uid = seq_track_uid(seq, track);
-    w_u32(w, track_place(seq, track));
-    exist_item_write(w, seq_track_num(seq, track), seq_track_named(seq, track),
-                     seq_track_name(seq, track), seq_track_params(seq, track));
-    unsigned int clips = seq_clip_count(seq, track);
-    w_u32(w, clips);
-    for (unsigned int i = 0; i < clips; i++) {
-        int clip = seq_clip_at(seq, track, i);
-        w_u32(w, seq_clip_uid(seq, clip));
-        exist_clip_write(w, seq, clip);
-    }
+static void exist_edges_write(IMAGE_W *w, const UNDO_MODULES *m,
+                              UNDO_OWNER owner) {
     size_t at = w_count_at(w);
     uint32_t count = 0;
     GraphPortInfo port;
     GraphPortInfo peer;
     for (size_t i = 0; graph_port_at(m->graph, GRAPH_PORT_LIST_ALL, i, &port);
          i++) {
-        if (port.owner_tag != m->seq_track_tag || port.owner_uid != uid)
+        if (port.owner_tag != owner.tag || port.owner_uid != owner.uid)
             continue;
         for (size_t c = 0;
              graph_port_connection_at(m->graph, port.key, c, &peer); c++) {
@@ -791,13 +841,53 @@ static void exist_track_write(IMAGE_W *w, const UNDO_MODULES *m, int track) {
     w_count_set(w, at, count);
 }
 
+// the edges of the owner called name, one that can not be connected is skipped
+static void exist_edges_read(IMAGE_R *r, const UNDO_MODULES *m,
+                             const char *name) {
+    uint32_t edges = r_u32(r);
+    for (uint32_t i = 0; !r->failed && i < edges; i++) {
+        uint64_t key = r_u64(r);
+        uint64_t peer = r_u64(r);
+        if (!r->failed && graph_connect_keys(m->graph, key, peer) != 0)
+            log_append_logfile("undo: an edge of %s could not be connected\n",
+                               name);
+    }
+}
+
+static unsigned int plugin_place(const UNDO_MODULES *m, uint64_t tag,
+                                 const void *plug) {
+    unsigned int place = 0;
+    for (const void *at;
+         (at = tag == m->lv2_tag ? plug_plugin_return(m->lv2, place)
+                                 : clap_plug_plugin_return(m->clap, place)) &&
+         at != plug;)
+        place++;
+    return place;
+}
+
+static void exist_track_write(IMAGE_W *w, const UNDO_MODULES *m, int track) {
+    SEQUENCER *seq = m->seq;
+    w_u32(w, track_place(seq, track));
+    exist_item_write(w, seq_track_num(seq, track), seq_track_named(seq, track),
+                     seq_track_name(seq, track), seq_track_params(seq, track));
+    unsigned int clips = seq_clip_count(seq, track);
+    w_u32(w, clips);
+    for (unsigned int i = 0; i < clips; i++) {
+        int clip = seq_clip_at(seq, track, i);
+        w_u32(w, seq_clip_uid(seq, clip));
+        exist_clip_write(w, seq, clip);
+    }
+    exist_edges_write(
+        w, m, (UNDO_OWNER){m->seq_track_tag, seq_track_uid(seq, track)});
+}
+
 static void exist_restored(const UNDO_MODULES *m, uint64_t tag, uint32_t uid) {
     if (m->restored)
         m->restored(m->arg, (UNDO_OWNER){tag, uid});
 }
 
-// the track of the image back with uid, its clips and its edges - one that
-// can not be connected is skipped. false on failure, nothing added then
+// the track of the image back with uid, its clips and its edges. false on
+// failure, nothing added then
 static bool exist_track_read(IMAGE_R *r, const UNDO_MODULES *m, uint32_t uid) {
     SEQUENCER *seq = m->seq;
     unsigned int place = r_u32(r);
@@ -810,14 +900,8 @@ static bool exist_track_read(IMAGE_R *r, const UNDO_MODULES *m, uint32_t uid) {
     uint32_t clips = ok ? r_u32(r) : 0;
     for (uint32_t i = 0; ok && i < clips; i++)
         ok = exist_clip_read(r, seq, track, r_u32(r), SEQ_PLACE_END) >= 0;
-    uint32_t edges = ok ? r_u32(r) : 0;
-    for (uint32_t i = 0; ok && !r->failed && i < edges; i++) {
-        uint64_t key = r_u64(r);
-        uint64_t peer = r_u64(r);
-        if (!r->failed && graph_connect_keys(m->graph, key, peer) != 0)
-            log_append_logfile("undo: an edge of %s could not be connected\n",
-                               seq_track_name(seq, track));
-    }
+    if (ok)
+        exist_edges_read(r, m, seq_track_name(seq, track));
     if (!ok || r->failed || r->left != 0) {
         seq_track_remove(seq, track);
         return false;
@@ -827,6 +911,112 @@ static bool exist_track_read(IMAGE_R *r, const UNDO_MODULES *m, uint32_t uid) {
         exist_restored(m, m->seq_clip_tag,
                        seq_clip_uid(seq, seq_clip_at(seq, track, i)));
     return true;
+}
+
+// PLUGIN STATE: target is the plugin. The image is a byte, PLUGIN_STATE and
+// the size (uint64_t) and bytes of the state it saved, or PLUGIN_PARAMS and
+// the params of one that saves none
+enum { PLUGIN_PARAMS = 0, PLUGIN_STATE };
+
+// until a cycle that started after the call ran through: the plugins have the
+// params and the state they were last given then. The graph may not run any
+// more - never waits for good
+static void graph_cycle_wait(const GRAPH *graph) {
+    const unsigned int from = graph_cycles(graph);
+    const struct timespec ms = {.tv_sec = 0, .tv_nsec = 1000000};
+    // the first to end may have started before
+    for (int t = 0; t < UNDO_CYCLES_WAIT_MS && graph_cycles(graph) - from < 2;
+         t++)
+        nanosleep(&ms, NULL);
+}
+
+static void plugin_state_write(IMAGE_W *w, const UNDO_MODULES *m,
+                               const PLUGIN_OPS *ops, void *plug) {
+    graph_cycle_wait(m->graph);
+    void *data = NULL;
+    size_t size = 0;
+    if (ops->state_get(plug, &data, &size) == 0) {
+        w_u8(w, PLUGIN_STATE);
+        w_u64(w, size);
+        if (size > 0)
+            w_put(w, data, size);
+        free(data);
+    } else {
+        w_u8(w, PLUGIN_PARAMS);
+        exist_params_write(w, ops->params(plug));
+    }
+}
+
+// false when the plugin did not take it or on a bad image
+static bool plugin_state_read(IMAGE_R *r, const PLUGIN_OPS *ops, void *plug) {
+    uint8_t what = r_u8(r);
+    if (what == PLUGIN_PARAMS)
+        return exist_params_read(r, ops->params(plug));
+    if (what != PLUGIN_STATE)
+        r->failed = true;
+    uint64_t size = r_u64(r);
+    const void *data = r_bytes(r, size);
+    return data && ops->state_set(plug, data, (size_t)size) == 0;
+}
+
+static void exist_plugin_write(IMAGE_W *w, const UNDO_MODULES *m,
+                               UNDO_OWNER owner) {
+    const PLUGIN_OPS *ops = plugin_ops(m, owner.tag);
+    void *plug = plugin_find(m, owner);
+    w_u32(w, plugin_place(m, owner.tag, plug));
+    w_u32(w, ops->num(plug));
+    w_str(w, ops->identity(plug));
+    plugin_state_write(w, m, ops, plug);
+    exist_edges_write(w, m, owner);
+}
+
+// the plugin of the image loaded again as owner, its state and its edges. As
+// in a song, one that does not take its state stays. false on failure, nothing
+// added then
+static bool exist_plugin_read(IMAGE_R *r, const UNDO_MODULES *m,
+                              UNDO_OWNER owner) {
+    const PLUGIN_OPS *ops = plugin_ops(m, owner.tag);
+    unsigned int place = r_u32(r);
+    uint32_t num = r_u32(r);
+    const char *identity = r_str(r);
+    if (!identity)
+        return false;
+    void *item = ops == &lv2_ops
+                     ? plug_plugin_list_item_by_uri(m->lv2, identity)
+                     : clap_plug_plugin_list_item_by_id(m->clap, identity);
+    if (!item || ops->load(item, (uint32_t)owner.uid, num, place) == 0) {
+        log_append_logfile("undo: plugin %s could not be loaded\n", identity);
+        return false;
+    }
+    void *plug = plugin_find(m, owner);
+    if (!plugin_state_read(r, ops, plug) && !r->failed)
+        log_append_logfile("undo: the state of %s did not load, it is at its "
+                           "defaults\n",
+                           ops->name(plug));
+    exist_edges_read(r, m, ops->name(plug));
+    if (r->failed || r->left != 0) {
+        ops->remove(plug);
+        return false;
+    }
+    exist_restored(m, owner.tag, (uint32_t)owner.uid);
+    return true;
+}
+
+static bool exist_present(const UNDO_MODULES *m, UNDO_OWNER owner) {
+    if (owner.tag == m->seq_track_tag)
+        return seq_track_find_uid(m->seq, (uint32_t)owner.uid) >= 0;
+    if (owner.tag == m->seq_clip_tag)
+        return seq_clip_find_uid(m->seq, (uint32_t)owner.uid) >= 0;
+    return plugin_find(m, owner) != NULL;
+}
+
+static bool exist_remove(const UNDO_MODULES *m, UNDO_OWNER owner) {
+    uint32_t uid = (uint32_t)owner.uid;
+    if (owner.tag == m->seq_track_tag)
+        return seq_track_remove(m->seq, seq_track_find_uid(m->seq, uid)) == 0;
+    if (owner.tag == m->seq_clip_tag)
+        return seq_clip_remove(m->seq, seq_clip_find_uid(m->seq, uid)) == 0;
+    return plugin_ops(m, owner.tag)->remove(plugin_find(m, owner)) == 0;
 }
 
 static void *exist_capture(void *user_data, const void *target,
@@ -841,23 +1031,31 @@ static void *exist_capture(void *user_data, const void *target,
     SEQUENCER *seq = m->seq;
     uint32_t uid = (uint32_t)owner.uid;
     IMAGE_W w = {0};
-    if (owner.tag == m->seq_track_tag) {
-        int track = seq_track_find_uid(seq, uid);
-        w_u8(&w, track >= 0 ? EXIST_PRESENT : EXIST_ABSENT);
-        if (track >= 0)
-            exist_track_write(&w, m, track);
-    } else {
+    bool present = exist_present(m, owner);
+    w_u8(&w, present ? EXIST_PRESENT : EXIST_ABSENT);
+    if (present && owner.tag == m->seq_track_tag) {
+        exist_track_write(&w, m, seq_track_find_uid(seq, uid));
+    } else if (present && owner.tag == m->seq_clip_tag) {
         int clip = seq_clip_find_uid(seq, uid);
-        w_u8(&w, clip >= 0 ? EXIST_PRESENT : EXIST_ABSENT);
-        if (clip >= 0) {
-            uint32_t track_uid = seq_clip_track_uid(seq, clip);
-            w_u32(&w, track_uid);
-            w_u32(&w,
-                  clip_place(seq, seq_track_find_uid(seq, track_uid), clip));
-            exist_clip_write(&w, seq, clip);
-        }
+        uint32_t track_uid = seq_clip_track_uid(seq, clip);
+        w_u32(&w, track_uid);
+        w_u32(&w, clip_place(seq, seq_track_find_uid(seq, track_uid), clip));
+        exist_clip_write(&w, seq, clip);
+    } else if (present) {
+        exist_plugin_write(&w, m, owner);
     }
     return w_done(&w, out_size);
+}
+
+// only whether it is there: changes of what it holds have their own records,
+// and a capture would make a plugin save its state
+static bool exist_holds(void *user_data, const void *target, size_t target_size,
+                        const void *image, size_t size) {
+    const UNDO_MODULES *m = &((APP_UNDO *)user_data)->modules;
+    UNDO_OWNER owner;
+    IMAGE_R r = {.at = image, .left = size};
+    return exist_target_read(m, target, target_size, &owner) &&
+           exist_present(m, owner) == (r_u8(&r) == EXIST_PRESENT);
 }
 
 // a live item is never replaced: its CX holds it
@@ -869,25 +1067,19 @@ static bool exist_restore(void *user_data, const void *target,
         return false;
     SEQUENCER *seq = m->seq;
     uint32_t uid = (uint32_t)owner.uid;
-    bool is_track = owner.tag == m->seq_track_tag;
-    int id =
-        is_track ? seq_track_find_uid(seq, uid) : seq_clip_find_uid(seq, uid);
     IMAGE_R r = {.at = image, .left = size};
     uint8_t present = r_u8(&r);
     if (r.failed || present > EXIST_PRESENT)
         return false;
-    if (present == EXIST_ABSENT) {
-        if (r.left != 0)
-            return false;
-        if (id < 0)
-            return true;
-        return (is_track ? seq_track_remove(seq, id)
-                         : seq_clip_remove(seq, id)) == 0;
-    }
-    if (id >= 0)
+    if (present == EXIST_ABSENT)
+        return r.left == 0 &&
+               (!exist_present(m, owner) || exist_remove(m, owner));
+    if (exist_present(m, owner))
         return false;
-    if (is_track)
+    if (owner.tag == m->seq_track_tag)
         return exist_track_read(&r, m, uid);
+    if (owner.tag != m->seq_clip_tag)
+        return exist_plugin_read(&r, m, owner);
     int track = seq_track_find_uid(seq, r_u32(&r));
     unsigned int place = r_u32(&r);
     if (r.failed || track < 0)
@@ -906,6 +1098,53 @@ static bool exist_restore(void *user_data, const void *target,
 static const HISTORY_KIND exist_kind = {
     .capture = exist_capture,
     .restore = exist_restore,
+    .holds = exist_holds,
+};
+
+static void *state_capture(void *user_data, const void *target,
+                           size_t target_size, const void *like,
+                           size_t like_size, size_t *out_size) {
+    (void)like;
+    (void)like_size;
+    const UNDO_MODULES *m = &((APP_UNDO *)user_data)->modules;
+    UNDO_OWNER owner;
+    void *plug = exist_target_read(m, target, target_size, &owner)
+                     ? plugin_find(m, owner)
+                     : NULL;
+    if (!plug)
+        return NULL;
+    IMAGE_W w = {0};
+    plugin_state_write(&w, m, plugin_ops(m, owner.tag), plug);
+    return w_done(&w, out_size);
+}
+
+static bool state_restore(void *user_data, const void *target,
+                          size_t target_size, const void *image, size_t size) {
+    const UNDO_MODULES *m = &((APP_UNDO *)user_data)->modules;
+    UNDO_OWNER owner;
+    void *plug = exist_target_read(m, target, target_size, &owner)
+                     ? plugin_find(m, owner)
+                     : NULL;
+    IMAGE_R r = {.at = image, .left = size};
+    return plug && plugin_state_read(&r, plugin_ops(m, owner.tag), plug) &&
+           r.left == 0;
+}
+
+// never: a plugin may load a preset after the call for it returned
+static bool state_holds(void *user_data, const void *target, size_t target_size,
+                        const void *image, size_t size) {
+    (void)user_data;
+    (void)target;
+    (void)target_size;
+    (void)image;
+    (void)size;
+    return false;
+}
+
+static const HISTORY_KIND state_kind = {
+    .capture = state_capture,
+    .restore = state_restore,
+    .holds = state_holds,
 };
 
 APP_UNDO *app_undo_init(const UNDO_MODULES *modules, size_t budget) {
@@ -1050,5 +1289,24 @@ void app_undo_existence(APP_UNDO *undo, UNDO_OWNER owner, bool added) {
     if (undo &&
         history_record(undo->history, &exist_kind, &owner, sizeof(owner),
                        added ? &absent : NULL, added ? sizeof(absent) : 0) != 0)
-        log_append_logfile("undo: a track or a clip could not be recorded\n");
+        log_append_logfile(
+            "undo: a track, a clip or a plugin could not be recorded\n");
+}
+
+UNDO_STATE app_undo_state_take(APP_UNDO *undo, UNDO_OWNER owner) {
+    UNDO_STATE state = {0};
+    if (undo)
+        state.image =
+            state_capture(undo, &owner, sizeof(owner), NULL, 0, &state.size);
+    return state;
+}
+
+void app_undo_state(APP_UNDO *undo, UNDO_OWNER owner, UNDO_STATE state,
+                    bool loaded) {
+    if (undo && loaded &&
+        (!state.image ||
+         history_record(undo->history, &state_kind, &owner, sizeof(owner),
+                        state.image, state.size) != 0))
+        log_append_logfile("undo: a plugin's state could not be recorded\n");
+    free(state.image);
 }
