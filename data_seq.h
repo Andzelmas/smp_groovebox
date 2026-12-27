@@ -10,20 +10,32 @@
 // arrives as CX_CHANGED on the clip, so a view re-queries what it shows then.
 // Events sort by start, then id. After every edit a NOTE ends at the start of
 // the next NOTE of its pitch; of two at one start only the newer is kept, so
-// at most 128 NOTEs overlap a tick.
+// at most 128 NOTEs overlap a tick. A controller has one point at a tick, the
+// newer one.
 // DATA_CAP_PLAYHEAD is read every frame - no event says it moved, nor that
 // the clip's length or meter changed.
 
 // event ticks per quarter note
 #define DATA_SEQ_PPQ 1920
 
+// all but NOTE are points of the track's channel's controllers: each holds its
+// value until the controller's next one
 typedef enum {
     DATA_SEQ_NOTE = 0,
+    DATA_SEQ_CC,
+    DATA_SEQ_PITCH_BEND,
+    DATA_SEQ_PRESSURE,
+    DATA_SEQ_PROGRAM,
 } DataSeqKind;
 
 // a kind filter is a mask of these
 #define DATA_SEQ_KIND_BIT(kind) (1u << (kind))
 #define DATA_SEQ_KINDS_ALL 0xffffffffu
+// a number filter that lets every number through
+#define DATA_SEQ_NUMBER_ANY 0xffffffffu
+
+// a CC point's numbers are below it, the rest are channel mode messages
+#define DATA_SEQ_CCS 120
 
 // lanes a view can lay events out in (tracker columns)
 #define DATA_SEQ_LANES 128
@@ -31,14 +43,17 @@ typedef enum {
 // one event, start and length in ticks. id: unique program-wide, never
 // reused, 0 = none. NOTE: number = pitch 0-127, value = velocity 1-127,
 // length = duration of at least 1. lane: the lane a view prefers to show it
-// in, 0 to DATA_SEQ_LANES - 1 - stored, never played
+// in, 0 to DATA_SEQ_LANES - 1 - stored, never played.
+// A point has length and lane 0. CC: number = the CC, value 0-127.
+// PITCH_BEND: value -8192 to 8191, 0 = centre. PRESSURE (the channel's) and
+// PROGRAM: value 0-127. These three have number 0. Every value is whole
 typedef struct {
     uint32_t id;
     uint32_t start;
     uint32_t length;
     uint16_t kind;
     uint16_t number;
-    int32_t value;
+    float value;
     uint16_t lane;
 } DataSeqEvent;
 

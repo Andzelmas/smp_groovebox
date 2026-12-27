@@ -9,10 +9,11 @@
 // edges never form a loop between nodes. Knows no backend. Every function here
 // is [main-thread], except the *_rt ones.
 // A MIDI edge that goes - disconnected, its source port or node removed -
-// leaves no note or sustain pedal on at an input that stays: from the next
-// plan's first cycle the input gets note-offs and CC64 0 for what arrived
-// through the edge and was not ended. A note another source of the input
-// plays too ends with them.
+// leaves no note on and no sustain pedal, pitch bend or channel pressure off
+// rest at an input that stays: from the next plan's first cycle the input gets
+// note-offs, CC64 0, a centred bend and pressure 0 for what arrived through
+// the edge and was not ended. What another source of the input holds too ends
+// with them.
 
 typedef struct _graph GRAPH;
 typedef struct _graph_node GRAPH_NODE;
@@ -156,7 +157,7 @@ int graph_disconnect_keys(GRAPH *graph, uint64_t key_a, uint64_t key_b);
 // next call retries
 int graph_plan_update(GRAPH *graph);
 // whether a cycle has run the newest plan through, and the MIDI edges dropped
-// up to it have ended their notes. True without a plan
+// up to it have ended what they left on. True without a plan
 bool graph_plan_ran(const GRAPH *graph);
 // how many cycles ran a plan through, wraps
 unsigned int graph_cycles(const GRAPH *graph);

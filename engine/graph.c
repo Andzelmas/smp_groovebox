@@ -18,7 +18,6 @@
 #define MIDI_REC_ALIGN 8
 // a record's size: the rest of the ring is unused, the next is at 0
 #define MIDI_REC_SKIP UINT32_MAX
-#define MIDI_CC_SUSTAIN 64
 // a bit per (channel, pitch)
 #define HELD_WORDS (16 * 128 / 64)
 
@@ -145,15 +144,15 @@ typedef struct {
     uint8_t ring[]; // MIDI_LINE_BYTES
 } MIDI_LINE;
 
-// the notes and sustain pedals a MIDI edge left on at its input, past its
-// delay. Shared by the plans that keep the edge; the plans after it is dropped
-// end them there
+// the notes a MIDI edge left on and the controllers it left off rest at its
+// input, past its delay. Shared by the plans that keep the edge; the plans
+// after it is dropped end them there
 typedef struct {
     const GRAPH_PORT *from; // the edge's source, compared only
     unsigned int plans;     // [main-thread] holding it, freed at 0
-    // [audio-thread] (channel, pitch) on, channels with CC64 down
+    // [audio-thread] (channel, pitch) on, controllers off rest
     uint64_t notes[HELD_WORDS];
-    uint16_t pedals;
+    MIDI_CTL_HELD ctls;
     // [audio-thread] -> [main-thread]: dropped, all ended. Carried into the
     // next plan until then
     atomic_bool ended;
@@ -1738,27 +1737,18 @@ static void held_note_rt(MIDI_HELD *held, const MIDI_BUF *buf) {
                 held->notes[bit / 64] |= mask;
             else
                 held->notes[bit / 64] &= ~mask;
-        } else if (type == MIDI_CC && (d[1] & 0x7F) == MIDI_CC_SUSTAIN) {
-            uint16_t ch = (uint16_t)(1U << midi_channel(d));
-            if ((d[2] & 0x7F) >= 64)
-                held->pedals |= ch;
-            else
-                held->pedals &= (uint16_t)~ch;
+        } else {
+            midi_ctl_held_msg(&held->ctls, d);
         }
     }
 }
 
-// [audio-thread] CC64 0 for its pedals, then note-offs, at the first frame
+// [audio-thread] its controllers to rest, then note-offs, at the first frame
 // while keep bytes stay free, each cleared as it goes out. The rest waits for
 // the next cycle
 static void held_end_rt(MIDI_HELD *held, MIDI_BUF *buf, uint32_t keep) {
-    while (held->pedals) {
-        unsigned int ch = (unsigned int)__builtin_ctz(held->pedals);
-        uint8_t msg[3] = {(uint8_t)(MIDI_CC | ch), MIDI_CC_SUSTAIN, 0};
-        if (!midi_buf_fits(buf, 3, keep) || !midi_buf_push(buf, 0, msg, 3))
-            return;
-        held->pedals &= (uint16_t)(held->pedals - 1);
-    }
+    if (!midi_ctl_held_end(&held->ctls, buf, keep))
+        return;
     for (unsigned int w = 0; w < HELD_WORDS; w++) {
         while (held->notes[w]) {
             unsigned int bit =

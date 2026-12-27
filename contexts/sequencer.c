@@ -31,13 +31,16 @@
 #define SEQ_METER_DEN_DEFAULT 1
 #define SEQ_METER_DENS 4
 #define SEQ_NOTE_MAX 127
-#define SEQ_CC_SUSTAIN 64
+#define SEQ_BEND_MIN (-8192)
+#define SEQ_BEND_MAX 8191
 // what a track's queue to main holds
 #define SEQ_TAKES 1024
 // recordings a track keeps: the open one and one ending
 #define SEQ_RECS 2
 // ticks Replace's erases gather before they go to main
 #define SEQ_ERASE_STEP SEQ_PPQ
+// a recorded controller moves until this many ticks after its last message
+#define SEQ_CTL_HOLD SEQ_PPQ
 
 // owner ids of a track's params, 0 stays "no owner id"
 enum seqTrackParamId {
@@ -64,6 +67,35 @@ enum seqClipParamId {
 // a beat of each is a whole number of ticks
 static const uint32_t meter_dens[SEQ_METER_DENS] = {2, 4, 8, 16};
 
+// a channel's controllers: the CCs by number, then one of each other kind
+enum seqCtlSlot {
+    SEQ_CTL_BEND = SEQ_CCS,
+    SEQ_CTL_PRESSURE,
+    SEQ_CTL_PROGRAM,
+    SEQ_CTLS
+};
+
+// what a controller's value is before its first point in a clip
+typedef enum {
+    // the first point's; the clip leaves it at its last one
+    SEQ_CTL_FIRST_POINT = 0,
+    // at rest, 0, where it also goes back to once the clip stops
+    SEQ_CTL_REST,
+    // none: its points act once, a value is never sent ahead of them
+    SEQ_CTL_ONCE,
+} SeqCtlRule;
+
+static const uint8_t ctl_rules[SEQ_CTLS] = {
+    [MIDI_CC_SUSTAIN] = SEQ_CTL_REST,
+    [SEQ_CTL_BEND] = SEQ_CTL_REST,
+    [SEQ_CTL_PRESSURE] = SEQ_CTL_REST,
+    // data entry, increment and decrement: of the parameter CC 98-101 chose
+    [6] = SEQ_CTL_ONCE,
+    [38] = SEQ_CTL_ONCE,
+    [96] = SEQ_CTL_ONCE,
+    [97] = SEQ_CTL_ONCE,
+};
+
 typedef enum {
     SEQ_REQ_NONE = 0,
     SEQ_REQ_LAUNCH,
@@ -79,20 +111,24 @@ typedef struct {
 
 typedef enum {
     SEQ_TAKE_NOTE = 0,
+    SEQ_TAKE_POINT,
     SEQ_TAKE_ERASE,
+    SEQ_TAKE_ERASE_CTL,
 } SeqTakeKind;
 
-// what a recording hands main. NOTE: a note, start and length in clip ticks.
-// ERASE: the notes with ids up to id_max starting in [start, start + length)
-// go
+// what a recording hands main, start and length in clip ticks. NOTE: number is
+// the pitch, value the velocity. POINT: number is the controller's slot. The
+// erases take what starts in [start, start + length): ERASE the events with
+// ids up to id_max, ERASE_CTL the points of the slot number, those of earlier
+// takes too
 typedef struct {
     uint32_t clip_uid;
     uint32_t start;
     uint32_t length;
     uint32_t id_max;
+    float value;
     uint8_t kind;
-    uint8_t pitch;
-    uint8_t velocity;
+    uint8_t number;
 } SEQ_TAKE;
 
 // a key down while recording, from its note-on's tick
@@ -102,9 +138,19 @@ typedef struct {
     int64_t from;
 } SEQ_HELD;
 
+// a controller while recording: at is its last message's tick, value that
+// one's. While it moves its older points up to until are erased and do not
+// play
+typedef struct {
+    bool moves;
+    float value;
+    int64_t at;
+    int64_t until;
+} SEQ_MOVE;
+
 // a recording into a clip, in ticks from its anchor as playback counts them,
-// in compensated time: it takes the notes in [from, to) and is over once now
-// reaches to. Replace: the notes the clip had at its start (ids up to id_max)
+// in compensated time: it takes the events in [from, to) and is over once now
+// reaches to. Replace: the events the clip had at its start (ids up to id_max)
 // starting in the clip length from `from`, up to to, are erased as now passes
 // them; while it lasts they do not play
 typedef struct {
@@ -118,9 +164,19 @@ typedef struct {
     int64_t erased;
     unsigned int held_count;
     SEQ_HELD held[SEQ_NOTE_MAX + 1];
+    unsigned int moves_count;
+    SEQ_MOVE moves[SEQ_CTLS];
 } SEQ_REC;
 
-// the notes that sound inside a clip, cut at its end, in the clip's order.
+// a compiled clip's points of one controller: count of SEQ_COMPILED.points
+// from first
+typedef struct {
+    uint32_t first;
+    uint32_t count;
+    uint16_t slot;
+} SEQ_CTL;
+
+// the events that play inside a clip, notes cut at its end, in play order.
 // Shared by the clip and the plans listing it, never changed once published
 typedef struct {
     unsigned int refs; // [main-thread] holders, freed at 0
@@ -130,6 +186,11 @@ typedef struct {
     // the largest id of the events, 0 for none
     uint32_t id_max;
     size_t count;
+    // the controllers in the order their values go out, and each one's points
+    // in order as indexes of events. Both after the events in one block
+    size_t ctl_count;
+    const SEQ_CTL *ctls;
+    const uint32_t *points;
     SEQ_EVENT events[];
 } SEQ_COMPILED;
 
@@ -171,6 +232,14 @@ typedef struct {
     int64_t off;
 } SEQ_NOTE;
 
+// which controllers' values go out ahead of the next tick a clip plays
+typedef enum {
+    SEQ_CHASE_NONE = 0,
+    // those that are not what the track sent last
+    SEQ_CHASE_CHANGED,
+    SEQ_CHASE_ALL,
+} SeqChase;
+
 // a track's side its process reads, the node's user_data. The graph releases
 // it once no plan runs the node, so it outlives the track - the params too
 typedef struct {
@@ -179,7 +248,7 @@ typedef struct {
     atomic_uint ack;
     // [main-thread] -> [audio-thread]
     RING_BUFFER *reqs;
-    // [audio-thread] -> [main-thread]: recorded notes, Replace's erases
+    // [audio-thread] -> [main-thread]: what recordings take and erase
     RING_BUFFER *takes;
     // [audio-thread] -> [main-thread]: takes the queue had no room for,
     // echoed messages the out had none for
@@ -239,17 +308,24 @@ typedef struct {
     double beat_type;
     SEQ_NOTE notes[SEQ_NOTE_MAX + 1];
     unsigned int sounding;
-    // notes a full out kept from ending at a switch or a one-shot's end:
-    // they end at the next cycle's first frame
+    // by controller slot: the value the clips last sent on channel (NAN for
+    // none), and whether they left it off rest there
+    uint8_t channel;
+    float ctl_sent[SEQ_CTLS];
+    bool ctl_off[SEQ_CTLS];
+    unsigned int ctl_off_count;
+    SeqChase chase;
+    // what a full out kept from ending at a switch or a one-shot's end: it
+    // ends at the next cycle's first frame
     bool end_pending;
     SEQ_REC recs[SEQ_RECS];
     // the echo merged with what the track plays
     MIDI_BUF *mix;
     // pitches the echo left on, by their channel + 1 (0 = off), and the
-    // channels it left a sustain pedal down on
+    // controllers it left off rest
     uint8_t echo_on[SEQ_NOTE_MAX + 1];
     unsigned int echo_count;
-    uint16_t echo_pedals;
+    MIDI_CTL_HELD echo_ctls;
 } SEQ_TRACK_RT;
 
 static bool track_process_rt(void *arg, NFRAMES_T nframes);
@@ -624,7 +700,7 @@ static void track_plan_free(SEQ_PLAN *plan) {
     free(plan);
 }
 
-// the clip's compiled notes in plan, NULL when the plan lacks the clip
+// the compiled clip in plan, NULL when the plan lacks it
 static const SEQ_COMPILED *track_plan_find(const SEQ_PLAN *plan,
                                            uint32_t uid) {
     for (size_t i = 0; plan && i < plan->count; i++)
@@ -654,6 +730,8 @@ static SEQ_TRACK_RT *track_rt_new(TRANSPORT *transport) {
     rt->reqs = ring_buffer_init(sizeof(SEQ_REQ), SEQ_REQ_QUEUE);
     rt->takes = ring_buffer_init(sizeof(SEQ_TAKE), SEQ_TAKES);
     rt->mix = midi_buf_new(MIDI_PORT_BUF_SIZE);
+    for (int i = 0; i < SEQ_CTLS; i++)
+        rt->ctl_sent[i] = NAN;
     if (!rt->reqs || !rt->takes || !rt->mix) {
         ring_buffer_clean(rt->reqs);
         ring_buffer_clean(rt->takes);
@@ -1123,6 +1201,41 @@ uint32_t seq_clip_play_state(SEQUENCER *seq, int clip_id, uint32_t *out_tick) {
     return flags;
 }
 
+// the controller a point moves, -1 for a note
+static int ctl_slot(const SEQ_EVENT *ev) {
+    switch (ev->kind) {
+    case SEQ_EVENT_CC:
+        return ev->number;
+    case SEQ_EVENT_PITCH_BEND:
+        return SEQ_CTL_BEND;
+    case SEQ_EVENT_PRESSURE:
+        return SEQ_CTL_PRESSURE;
+    case SEQ_EVENT_PROGRAM:
+        return SEQ_CTL_PROGRAM;
+    default:
+        return -1;
+    }
+}
+
+// the point of slot with value at start
+static SEQ_EVENT ctl_point(int slot, uint32_t start, float value) {
+    SEQ_EVENT ev = {.start = start, .value = value};
+    if (slot < SEQ_CCS) {
+        ev.kind = SEQ_EVENT_CC;
+        ev.number = (uint16_t)slot;
+    } else {
+        ev.kind = slot == SEQ_CTL_BEND       ? SEQ_EVENT_PITCH_BEND
+                  : slot == SEQ_CTL_PRESSURE ? SEQ_EVENT_PRESSURE
+                                             : SEQ_EVENT_PROGRAM;
+    }
+    return ev;
+}
+
+static bool event_accepted(const SEQ_EVENT *ev) {
+    return ev->kind < SEQ_EVENT_KIND_COUNT &&
+           (ev->kind != SEQ_EVENT_CC || ev->number < SEQ_CCS);
+}
+
 // a pre-edit event's place in the edit's work array
 typedef struct {
     uint32_t id;
@@ -1175,7 +1288,8 @@ static size_t events_first_at(const SEQ_EVENT *events, size_t n,
 }
 
 void seq_events_iter_init(SEQUENCER *seq, int clip_id, uint32_t from,
-                          uint32_t to, uint32_t kinds, SEQ_EVENTS_ITER *it) {
+                          uint32_t to, uint32_t kinds, uint32_t number,
+                          SEQ_EVENTS_ITER *it) {
     if (!it)
         return;
     *it = (SEQ_EVENTS_ITER){0};
@@ -1191,6 +1305,7 @@ void seq_events_iter_init(SEQUENCER *seq, int clip_id, uint32_t from,
     it->from = from;
     it->to = to;
     it->kinds = kinds;
+    it->number = number;
 }
 
 const SEQ_EVENT *seq_events_iter_next(SEQ_EVENTS_ITER *it) {
@@ -1199,6 +1314,7 @@ const SEQ_EVENT *seq_events_iter_next(SEQ_EVENTS_ITER *it) {
     while (it->at < it->count && it->events[it->at].start < it->to) {
         const SEQ_EVENT *ev = &it->events[it->at++];
         if ((it->kinds & SEQ_KIND_BIT(ev->kind)) &&
+            (it->number == SEQ_NUMBER_ANY || it->number == ev->number) &&
             (uint64_t)ev->start + event_span(ev) > it->from)
             return ev;
     }
@@ -1206,12 +1322,12 @@ const SEQ_EVENT *seq_events_iter_next(SEQ_EVENTS_ITER *it) {
 }
 
 size_t seq_events_query(SEQUENCER *seq, int clip_id, uint32_t from,
-                        uint32_t to, uint32_t kinds, SEQ_EVENT *out,
-                        size_t cap) {
+                        uint32_t to, uint32_t kinds, uint32_t number,
+                        SEQ_EVENT *out, size_t cap) {
     if (cap > 0 && !out)
         return 0;
     SEQ_EVENTS_ITER it;
-    seq_events_iter_init(seq, clip_id, from, to, kinds, &it);
+    seq_events_iter_init(seq, clip_id, from, to, kinds, number, &it);
     size_t total = 0;
     for (const SEQ_EVENT *ev; (ev = seq_events_iter_next(&it)); total++)
         if (total < cap)
@@ -1219,20 +1335,35 @@ size_t seq_events_query(SEQUENCER *seq, int clip_id, uint32_t from,
     return total;
 }
 
-// pitch, velocity and lane into range, start and length into the clip unless
+// whole and in lo-hi, lo for a NAN. Never -0: undo images are compared byte
+// for byte
+static float value_clamp(float value, float lo, float hi) {
+    if (!(value > lo))
+        return lo;
+    return value < hi ? roundf(value) + 0.0f : hi;
+}
+
+// the fields into the kind's ranges, start and length into the clip unless
 // they are was's. A start past the end (a kept event's) leaves 1 tick of room
-static void note_clamp(SEQ_EVENT *ev, const SEQ_EVENT *was, uint32_t ticks) {
+static void event_clamp(SEQ_EVENT *ev, const SEQ_EVENT *was, uint32_t ticks) {
+    if ((!was || ev->start != was->start) && ev->start >= ticks)
+        ev->start = ticks - 1;
+    if (ev->kind != SEQ_EVENT_NOTE) {
+        bool bend = ev->kind == SEQ_EVENT_PITCH_BEND;
+        ev->value = value_clamp(ev->value, bend ? SEQ_BEND_MIN : 0,
+                                bend ? SEQ_BEND_MAX : 127);
+        if (ev->kind != SEQ_EVENT_CC)
+            ev->number = 0;
+        ev->length = 0;
+        ev->lane = 0;
+        return;
+    }
     if (ev->number > SEQ_NOTE_MAX)
         ev->number = SEQ_NOTE_MAX;
     if (ev->lane >= SEQ_LANES)
         ev->lane = SEQ_LANES - 1;
-    if (ev->value < 1)
-        ev->value = 1;
-    else if (ev->value > SEQ_NOTE_MAX)
-        ev->value = SEQ_NOTE_MAX;
-    if ((!was || ev->start != was->start) && ev->start >= ticks)
-        ev->start = ticks - 1;
-    if (was && ev->length == was->length) {
+    ev->value = value_clamp(ev->value, 1, SEQ_NOTE_MAX);
+    if (was && was->kind == SEQ_EVENT_NOTE && ev->length == was->length) {
         // a kept length still ends within 32 bits
         if (ev->length > UINT32_MAX - ev->start)
             ev->length = UINT32_MAX - ev->start;
@@ -1259,15 +1390,26 @@ static SEQ_EVENT *work_find(const SEQ_ID_AT *index, size_t n, SEQ_EVENT *work,
 }
 
 // sorted work: each NOTE ends by the next start of its pitch, the older of
-// two at one start goes (id 0)
-static void notes_trim(SEQ_EVENT *work, size_t n) {
+// two at one start goes (id 0), as the older of two points of a controller
+static void events_trim(SEQ_EVENT *work, size_t n) {
     size_t last[SEQ_NOTE_MAX + 1];
     for (int p = 0; p <= SEQ_NOTE_MAX; p++)
         last[p] = SIZE_MAX;
+    size_t last_point[SEQ_CTLS];
+    for (int s = 0; s < SEQ_CTLS; s++)
+        last_point[s] = SIZE_MAX;
     for (size_t i = 0; i < n; i++) {
         SEQ_EVENT *ev = &work[i];
-        if (ev->id == 0 || ev->kind != SEQ_EVENT_NOTE)
+        if (ev->id == 0)
             continue;
+        int slot = ctl_slot(ev);
+        if (slot >= 0) {
+            size_t was = last_point[slot];
+            if (was != SIZE_MAX && work[was].start == ev->start)
+                work[was].id = 0;
+            last_point[slot] = i;
+            continue;
+        }
         SEQ_EVENT *prev =
             last[ev->number] != SIZE_MAX ? &work[last[ev->number]] : NULL;
         if (prev && (uint64_t)prev->start + prev->length > ev->start) {
@@ -1347,7 +1489,7 @@ SeqEventsResult seq_events_edit(SEQUENCER *seq, int clip_id, SEQ_EDIT *edits,
         if (op != SEQ_EDIT_INSERT && op != SEQ_EDIT_REMOVE &&
             op != SEQ_EDIT_SET)
             return SEQ_EVENTS_ERR_INVALID;
-        if (op != SEQ_EDIT_REMOVE && edits[i].event.kind != SEQ_EVENT_NOTE)
+        if (op != SEQ_EDIT_REMOVE && !event_accepted(&edits[i].event))
             return SEQ_EVENTS_ERR_INVALID;
         if (op == SEQ_EDIT_INSERT) {
             inserts++;
@@ -1386,7 +1528,7 @@ SeqEventsResult seq_events_edit(SEQUENCER *seq, int clip_id, SEQ_EDIT *edits,
         if (edits[i].op == SEQ_EDIT_INSERT) {
             if (ev.id == 0)
                 ev.id = ++next_id;
-            note_clamp(&ev, NULL, ticks);
+            event_clamp(&ev, NULL, ticks);
             work[used++] = ev;
             continue;
         }
@@ -1399,11 +1541,11 @@ SeqEventsResult seq_events_edit(SEQUENCER *seq, int clip_id, SEQ_EDIT *edits,
             was->id = 0;
             continue;
         }
-        note_clamp(&ev, was, ticks);
+        event_clamp(&ev, was, ticks);
         *was = ev;
     }
     qsort(work, used, sizeof(SEQ_EVENT), event_cmp);
-    notes_trim(work, used);
+    events_trim(work, used);
     size_t kept = 0;
     uint32_t span = 0;
     for (size_t i = 0; i < used; i++) {
@@ -1563,10 +1705,10 @@ SeqEventsResult seq_events_transpose(SEQUENCER *seq, int clip_id,
     return notes_change(seq, clip_id, note_transpose, &semitones);
 }
 
-// the edit keeps it in 1-127, the top here keeps lround in range
+// the edit keeps it at least 1, the top here keeps it a float
 static void note_velocity_scale(SEQ_EVENT *note, const void *arg) {
     double value = note->value * *(const double *)arg / 100.0;
-    note->value = value >= SEQ_NOTE_MAX ? SEQ_NOTE_MAX : (int32_t)lround(value);
+    note->value = value >= SEQ_NOTE_MAX ? SEQ_NOTE_MAX : (float)round(value);
 }
 
 SeqEventsResult seq_events_velocity_scale(SEQUENCER *seq, int clip_id,
@@ -1594,14 +1736,72 @@ SeqEventsResult seq_events_clear(SEQUENCER *seq, int clip_id) {
     return res;
 }
 
-// the notes that sound inside the clip as it is now. NULL on failure
+// how events of one tick go out: a bank, the program that takes it, the other
+// controllers, then the notes that play with them
+static int play_rank(int slot) {
+    if (slot < 0)
+        return 3;
+    if (slot == 0 || slot == 32)
+        return 0;
+    return slot == SEQ_CTL_PROGRAM ? 1 : 2;
+}
+
+static int play_cmp(const void *a, const void *b) {
+    const SEQ_EVENT *x = (const SEQ_EVENT *)a;
+    const SEQ_EVENT *y = (const SEQ_EVENT *)b;
+    if (x->start != y->start)
+        return x->start < y->start ? -1 : 1;
+    int rank = play_rank(ctl_slot(x)) - play_rank(ctl_slot(y));
+    return rank != 0 ? rank : (x->id > y->id) - (x->id < y->id);
+}
+
+// ctls and points of the sorted events, per_ctl how many points a slot has
+static void compiled_index(const SEQ_COMPILED *compiled,
+                           const uint32_t *per_ctl, SEQ_CTL *ctls,
+                           uint32_t *points) {
+    uint32_t next[SEQ_CTLS];
+    uint32_t at = 0;
+    for (int rank = 0; rank < play_rank(-1); rank++) {
+        for (int s = 0; s < SEQ_CTLS; s++) {
+            if (per_ctl[s] == 0 || play_rank(s) != rank)
+                continue;
+            *ctls++ = (SEQ_CTL){
+                .first = at, .count = per_ctl[s], .slot = (uint16_t)s};
+            next[s] = at;
+            at += per_ctl[s];
+        }
+    }
+    for (size_t i = 0; i < compiled->count; i++) {
+        int slot = ctl_slot(&compiled->events[i]);
+        if (slot >= 0)
+            points[next[slot]++] = (uint32_t)i;
+    }
+}
+
+// what plays inside the clip as it is now. NULL on failure
 static SEQ_COMPILED *clip_compile(const SEQ_CLIP *clip) {
     uint32_t ticks = clip_ticks(clip);
     size_t count = events_first_at(clip->events, clip->event_count, ticks);
+    uint32_t per_ctl[SEQ_CTLS] = {0};
+    size_t ctl_count = 0;
+    size_t point_count = 0;
+    for (size_t i = 0; i < count; i++) {
+        int slot = ctl_slot(&clip->events[i]);
+        if (slot < 0)
+            continue;
+        ctl_count += per_ctl[slot]++ == 0;
+        point_count++;
+    }
     SEQ_COMPILED *compiled =
-        malloc(sizeof(SEQ_COMPILED) + sizeof(SEQ_EVENT) * count);
+        malloc(sizeof(SEQ_COMPILED) + sizeof(SEQ_EVENT) * count +
+               sizeof(SEQ_CTL) * ctl_count + sizeof(uint32_t) * point_count);
     if (!compiled)
         return NULL;
+    SEQ_CTL *ctls = (SEQ_CTL *)&compiled->events[count];
+    uint32_t *points = (uint32_t *)&ctls[ctl_count];
+    compiled->ctl_count = ctl_count;
+    compiled->ctls = ctls;
+    compiled->points = points;
     compiled->refs = 1;
     compiled->ticks = ticks;
     compiled->loop = clip_param(clip, SEQ_CLIP_PARAM_LOOP) != 0;
@@ -1614,6 +1814,10 @@ static SEQ_COMPILED *clip_compile(const SEQ_CLIP *clip) {
         compiled->events[i] = ev;
         if (ev.id > compiled->id_max)
             compiled->id_max = ev.id;
+    }
+    if (point_count > 0) {
+        qsort(compiled->events, count, sizeof(SEQ_EVENT), play_cmp);
+        compiled_index(compiled, per_ctl, ctls, points);
     }
     return compiled;
 }
@@ -1678,6 +1882,53 @@ static bool notes_end_rt(SEQ_TRACK_RT *rt, MIDI_BUF *out, NFRAMES_T offset) {
     return true;
 }
 
+// false when out is full: the values go out again at the next tick played
+static bool ctl_send_rt(SEQ_TRACK_RT *rt, MIDI_BUF *out, int slot, float value,
+                        NFRAMES_T offset) {
+    int v = (int)value;
+    uint8_t msg[3] = {(uint8_t)(MIDI_CC | rt->channel), (uint8_t)slot,
+                      (uint8_t)v};
+    uint32_t size = 3;
+    if (slot == SEQ_CTL_BEND) {
+        v -= SEQ_BEND_MIN;
+        msg[0] = (uint8_t)(MIDI_PITCH_BEND | rt->channel);
+        msg[1] = (uint8_t)(v & 0x7F);
+        msg[2] = (uint8_t)(v >> 7);
+    } else if (slot >= SEQ_CCS) {
+        msg[0] = (uint8_t)((slot == SEQ_CTL_PRESSURE ? MIDI_CHANNEL_PRESSURE
+                                                     : MIDI_PROGRAM) |
+                           rt->channel);
+        msg[1] = (uint8_t)v;
+        size = 2;
+    }
+    if (!midi_buf_push(out, offset, msg, size)) {
+        rt->chase = SEQ_CHASE_ALL;
+        return false;
+    }
+    rt->ctl_sent[slot] = value;
+    if (ctl_rules[slot] == SEQ_CTL_REST) {
+        bool off = value != 0;
+        rt->ctl_off_count += off;
+        rt->ctl_off_count -= rt->ctl_off[slot];
+        rt->ctl_off[slot] = off;
+    }
+    return true;
+}
+
+// the controllers the clips left off rest go back to it. false when some are
+// left
+static bool ctls_rest_rt(SEQ_TRACK_RT *rt, MIDI_BUF *out, NFRAMES_T offset) {
+    for (int s = 0; rt->ctl_off_count > 0 && s < SEQ_CTLS; s++)
+        if (rt->ctl_off[s] && !ctl_send_rt(rt, out, s, 0, offset))
+            return false;
+    return true;
+}
+
+// what the clips left on ends. false when some is left
+static bool sound_end_rt(SEQ_TRACK_RT *rt, MIDI_BUF *out, NFRAMES_T offset) {
+    return ctls_rest_rt(rt, out, offset) && notes_end_rt(rt, out, offset);
+}
+
 // the notes that end by tick, in order
 static void notes_off_until_rt(SEQ_TRACK_RT *rt, const SEQ_CYCLE *c,
                                int64_t tick) {
@@ -1740,6 +1991,34 @@ static void take_push_rt(SEQ_TRACK_RT *rt, const SEQ_TAKE *take) {
         atomic_fetch_add(&rt->takes_lost, 1);
 }
 
+// take for what starts in [from, to), split at the clip's end
+static void rec_erase_push_rt(SEQ_TRACK_RT *rt, SEQ_TAKE take, int64_t ticks,
+                              int64_t from, int64_t to) {
+    while (from < to) {
+        int64_t base = div_floor(from, ticks) * ticks;
+        int64_t until = base + ticks < to ? base + ticks : to;
+        take.start = (uint32_t)(from - base);
+        take.length = (uint32_t)(until - from);
+        take_push_rt(rt, &take);
+        from = until;
+    }
+}
+
+// Replace's erases up to tick go to main
+static void rec_erase_to_rt(SEQ_TRACK_RT *rt, SEQ_REC *r, int64_t ticks,
+                            int64_t tick) {
+    int64_t end = r->from + ticks < r->to ? r->from + ticks : r->to;
+    if (tick > end)
+        tick = end;
+    if (!r->replace || r->erased >= tick)
+        return;
+    SEQ_TAKE take = {.kind = SEQ_TAKE_ERASE,
+                     .clip_uid = r->clip_uid,
+                     .id_max = r->id_max};
+    rec_erase_push_rt(rt, take, ticks, r->erased, tick);
+    r->erased = tick;
+}
+
 // the note held at pitch ends at tick, its pass's end at the latest; at least
 // a tick long
 static void rec_note_end_rt(SEQ_TRACK_RT *rt, SEQ_REC *r,
@@ -1759,32 +2038,73 @@ static void rec_note_end_rt(SEQ_TRACK_RT *rt, SEQ_REC *r,
                      .clip_uid = r->clip_uid,
                      .start = (uint32_t)(held->from - base),
                      .length = (uint32_t)(end - held->from),
-                     .pitch = (uint8_t)pitch,
-                     .velocity = held->velocity};
+                     .number = (uint8_t)pitch,
+                     .value = held->velocity};
+    // an old note not erased yet would cut it
+    rec_erase_to_rt(rt, r, ticks, end);
     take_push_rt(rt, &take);
 }
 
-// Replace's erases up to tick, sent once SEQ_ERASE_STEP ticks gathered and
-// at the end, split at the clip's end
-static void rec_erase_rt(SEQ_TRACK_RT *rt, SEQ_REC *r, int64_t ticks,
+// the older points of the controller slot after its last message go up to tick
+static void rec_ctl_erase_rt(SEQ_TRACK_RT *rt, const SEQ_REC *r, int slot,
+                             int64_t ticks, int64_t tick) {
+    SEQ_TAKE take = {.kind = SEQ_TAKE_ERASE_CTL,
+                     .clip_uid = r->clip_uid,
+                     .number = (uint8_t)slot};
+    rec_erase_push_rt(rt, take, ticks, r->moves[slot].at + 1, tick);
+}
+
+// the controllers whose move ends by tick stop moving
+static void rec_moves_rt(SEQ_TRACK_RT *rt, SEQ_REC *r, int64_t ticks,
                          int64_t tick) {
-    int64_t end = r->from + ticks;
-    if (r->to < end)
-        end = r->to;
-    if (tick >= end)
-        tick = end;
-    else if (tick - r->erased < SEQ_ERASE_STEP)
-        return;
-    while (r->erased < tick) {
-        int64_t base = div_floor(r->erased, ticks) * ticks;
-        int64_t until = base + ticks < tick ? base + ticks : tick;
-        SEQ_TAKE take = {.kind = SEQ_TAKE_ERASE,
-                         .clip_uid = r->clip_uid,
-                         .start = (uint32_t)(r->erased - base),
-                         .length = (uint32_t)(until - r->erased),
-                         .id_max = r->id_max};
-        take_push_rt(rt, &take);
-        r->erased = until;
+    for (int s = 0; r->moves_count > 0 && s < SEQ_CTLS; s++) {
+        SEQ_MOVE *m = &r->moves[s];
+        if (!m->moves)
+            continue;
+        int64_t end = m->until < r->to ? m->until : r->to;
+        if (tick < end)
+            continue;
+        rec_ctl_erase_rt(rt, r, s, ticks, end);
+        m->moves = false;
+        r->moves_count--;
+    }
+}
+
+static void rec_point_push_rt(SEQ_TRACK_RT *rt, const SEQ_REC *r, int slot,
+                              float value, int64_t ticks, int64_t tick) {
+    SEQ_TAKE take = {.kind = SEQ_TAKE_POINT,
+                     .clip_uid = r->clip_uid,
+                     .start =
+                         (uint32_t)(tick - div_floor(tick, ticks) * ticks),
+                     .number = (uint8_t)slot,
+                     .value = value};
+    take_push_rt(rt, &take);
+}
+
+// a message of the controller slot at tick. Moving, it owns the ticks since
+// its last one
+static void rec_point_rt(SEQ_TRACK_RT *rt, SEQ_REC *r, int slot, float value,
+                         int64_t ticks, int64_t tick) {
+    SEQ_MOVE *m = &r->moves[slot];
+    if (m->moves)
+        rec_ctl_erase_rt(rt, r, slot, ticks, tick < m->until ? tick : m->until);
+    else
+        r->moves_count++;
+    // in a short clip the hold must not reach the move's own points
+    int64_t hold = ticks / 4 < SEQ_CTL_HOLD ? ticks / 4 : SEQ_CTL_HOLD;
+    *m = (SEQ_MOVE){
+        .moves = true, .value = value, .at = tick, .until = tick + hold};
+    rec_point_push_rt(rt, r, slot, value, ticks, tick);
+}
+
+// a controller left off rest goes back where the recording ends, as a held
+// note ends there. At the clip's end, where every pass does it, base is r->to
+static void rec_rest_rt(SEQ_TRACK_RT *rt, const SEQ_REC *r, int64_t ticks) {
+    int64_t base = div_floor(r->to, ticks) * ticks;
+    for (int s = 0; s < SEQ_CTLS; s++) {
+        const SEQ_MOVE *m = &r->moves[s];
+        if (ctl_rules[s] == SEQ_CTL_REST && m->value != 0 && m->at >= base)
+            rec_point_push_rt(rt, r, s, 0, ticks, r->to);
     }
 }
 
@@ -1795,13 +2115,16 @@ static void rec_finish_rt(SEQ_TRACK_RT *rt, SEQ_REC *r,
     for (int p = 0; clip && r->held_count > 0 && p <= SEQ_NOTE_MAX; p++)
         if (r->held[p].on)
             rec_note_end_rt(rt, r, clip, p, r->to);
-    if (clip && r->replace)
-        rec_erase_rt(rt, r, clip->ticks, r->to);
+    if (clip) {
+        rec_moves_rt(rt, r, clip->ticks, r->to);
+        rec_rest_rt(rt, r, clip->ticks);
+        rec_erase_to_rt(rt, r, clip->ticks, r->to);
+    }
     r->clip_uid = 0;
 }
 
-// the recording reaches tick: a held note ends at its pass's end, Replace
-// erases what it passed
+// the recording reaches tick: a held note ends at its pass's end, what moves
+// and Replace erase what it passed
 static void rec_advance_rt(SEQ_TRACK_RT *rt, SEQ_REC *r,
                            const SEQ_COMPILED *clip, int64_t tick) {
     if (tick > r->to)
@@ -1816,8 +2139,9 @@ static void rec_advance_rt(SEQ_TRACK_RT *rt, SEQ_REC *r,
             if (end <= tick)
                 rec_note_end_rt(rt, r, clip, p, end);
         }
-        if (r->replace)
-            rec_erase_rt(rt, r, ticks, tick);
+        rec_moves_rt(rt, r, ticks, tick);
+        if (tick - r->erased >= SEQ_ERASE_STEP || tick >= r->from + ticks)
+            rec_erase_to_rt(rt, r, ticks, tick);
     }
     if (r->now >= r->to)
         rec_finish_rt(rt, r, clip);
@@ -1850,6 +2174,7 @@ static void rec_start_rt(SEQ_TRACK_RT *rt, const SEQ_CYCLE *c,
                                                                  : &rt->recs[1];
         rec_finish_rt(rt, r, track_plan_find(plan, r->clip_uid));
     }
+    memset(r, 0, sizeof(*r));
     r->clip_uid = rt->clip_uid;
     r->replace = replace;
     r->id_max = clip->id_max;
@@ -1858,8 +2183,6 @@ static void rec_start_rt(SEQ_TRACK_RT *rt, const SEQ_CYCLE *c,
     r->to = INT64_MAX;
     r->now = from;
     r->erased = from;
-    r->held_count = 0;
-    memset(r->held, 0, sizeof(r->held));
 }
 
 // every recording stops where it got to: a stop or a jump
@@ -1884,16 +2207,104 @@ static bool rec_hides_rt(const SEQ_TRACK_RT *rt, const SEQ_COMPILED *clip,
             continue;
         int64_t at = (int64_t)ev->start - r->from;
         at -= div_floor(at, ticks) * ticks;
-        if (at < r->to - r->from)
+        if (r->from + at < r->to)
             return true;
     }
     return false;
 }
 
-// the cycle's notes from the in into the recordings, at the ticks where the
-// player heard them: the in's latency since the interface and the out's
-// until it earlier. A note goes to the recording whose range holds its tick:
-// they do not overlap
+// whether the player moves the controller slot in a recording of what plays:
+// the clip's points of it are quiet
+static bool ctl_moves_rt(const SEQ_TRACK_RT *rt, int slot, int64_t tick) {
+    for (int i = 0; i < SEQ_RECS; i++) {
+        const SEQ_REC *r = &rt->recs[i];
+        const SEQ_MOVE *m = &r->moves[slot];
+        if (r->clip_uid == rt->clip_uid && r->anchor == rt->anchor &&
+            m->moves && tick < m->until && tick < r->to)
+            return true;
+    }
+    return false;
+}
+
+// the value ctl has at clip tick at, to send ahead of the events there. false
+// for none: a point there sends it, it acts once, a recording keeps it quiet
+static bool ctl_value_rt(const SEQ_TRACK_RT *rt, const SEQ_COMPILED *clip,
+                         const SEQ_CTL *ctl, uint32_t at, float *out) {
+    if (ctl_rules[ctl->slot] == SEQ_CTL_ONCE)
+        return false;
+    const uint32_t *points = &clip->points[ctl->first];
+    uint32_t first = clip->events[points[0]].start;
+    if (at < first && ctl_rules[ctl->slot] == SEQ_CTL_REST) {
+        *out = 0;
+        return true;
+    }
+    // the last point by at, the first one before it
+    uint32_t lo = 0;
+    uint32_t hi = at > first ? ctl->count : 1;
+    while (hi - lo > 1) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (clip->events[points[mid]].start <= at)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    const SEQ_EVENT *ev = &clip->events[points[lo]];
+    if (ev->start == at || rec_hides_rt(rt, clip, ev))
+        return false;
+    *out = ev->value;
+    return true;
+}
+
+// the clip's controllers go to their values at tick, ahead of its events; one
+// off rest that has no points any more rests
+static void ctls_chase_rt(SEQ_TRACK_RT *rt, const SEQ_CYCLE *c,
+                          const SEQ_COMPILED *clip, int64_t tick) {
+    int64_t ticks = clip->ticks;
+    uint32_t at = (uint32_t)(tick - div_floor(tick, ticks) * ticks);
+    NFRAMES_T offset = tick_offset(rt, c, tick);
+    bool all = at == 0 || rt->chase == SEQ_CHASE_ALL;
+    // a full out sets it again
+    rt->chase = SEQ_CHASE_NONE;
+    bool has[SEQ_CTLS] = {false};
+    for (size_t i = 0; i < clip->ctl_count; i++) {
+        int slot = clip->ctls[i].slot;
+        has[slot] = true;
+        float value;
+        if (!ctl_moves_rt(rt, slot, tick) &&
+            ctl_value_rt(rt, clip, &clip->ctls[i], at, &value) &&
+            (all || value != rt->ctl_sent[slot]))
+            ctl_send_rt(rt, c->out, slot, value, offset);
+    }
+    for (int s = 0; rt->ctl_off_count > 0 && s < SEQ_CTLS; s++)
+        if (rt->ctl_off[s] && !has[s])
+            ctl_send_rt(rt, c->out, s, 0, offset);
+}
+
+// the slot and value of a message a recording takes as a point, -1 for
+// another one
+static int msg_ctl(const uint8_t *d, float *value) {
+    int low = d[1] & 0x7F;
+    *value = (float)low;
+    switch (midi_type(d)) {
+    case MIDI_CC:
+        *value = (float)(d[2] & 0x7F);
+        return low < SEQ_CCS ? low : -1;
+    case MIDI_PITCH_BEND:
+        *value = (float)((((d[2] & 0x7F) << 7) | low) + SEQ_BEND_MIN);
+        return SEQ_CTL_BEND;
+    case MIDI_CHANNEL_PRESSURE:
+        return SEQ_CTL_PRESSURE;
+    case MIDI_PROGRAM:
+        return SEQ_CTL_PROGRAM;
+    default:
+        return -1;
+    }
+}
+
+// the cycle's notes and controllers from the in into the recordings, at the
+// ticks where the player heard them: the in's latency since the interface and
+// the out's until it earlier. A message goes to the recording whose range
+// holds its tick: they do not overlap
 static void rec_input_rt(SEQ_TRACK_RT *rt, const SEQ_CYCLE *c,
                          const SEQ_PLAN *plan, const MIDI_BUF *in) {
     SEQ_REC *recs = rt->recs;
@@ -1911,8 +2322,13 @@ static void rec_input_rt(SEQ_TRACK_RT *rt, const SEQ_CYCLE *c,
     while (midi_buf_next(&it, &ev)) {
         const uint8_t *d = ev.data;
         uint8_t type = midi_type(d);
-        if (type != MIDI_NOTE_ON && type != MIDI_NOTE_OFF)
-            continue;
+        float value = 0;
+        int slot = -1;
+        if (type != MIDI_NOTE_ON && type != MIDI_NOTE_OFF) {
+            slot = type < MIDI_SYSEX ? msg_ctl(d, &value) : -1;
+            if (slot < 0)
+                continue;
+        }
         double beat = transport_beat_at(pos, pos->frame + ev.frame) - shift;
         int to = -1;
         int64_t tick = 0;
@@ -1926,6 +2342,10 @@ static void rec_input_rt(SEQ_TRACK_RT *rt, const SEQ_CYCLE *c,
         if (to < 0)
             continue;
         SEQ_REC *r = &recs[to];
+        if (slot >= 0) {
+            rec_point_rt(rt, r, slot, value, clips[to]->ticks, tick);
+            continue;
+        }
         int pitch = d[1] & 0x7F;
         if (r->held[pitch].on)
             rec_note_end_rt(rt, r, clips[to], pitch, tick);
@@ -1945,13 +2365,8 @@ static void rec_input_rt(SEQ_TRACK_RT *rt, const SEQ_CYCLE *c,
 // what the echo left on ends at frame 0. false while some is left: out is
 // full, the next cycle goes on
 static bool echo_end_rt(SEQ_TRACK_RT *rt, MIDI_BUF *out) {
-    while (rt->echo_pedals) {
-        unsigned int ch = (unsigned int)__builtin_ctz(rt->echo_pedals);
-        uint8_t msg[3] = {(uint8_t)(MIDI_CC | ch), SEQ_CC_SUSTAIN, 0};
-        if (!midi_buf_push(out, 0, msg, 3))
-            return false;
-        rt->echo_pedals &= (uint16_t)(rt->echo_pedals - 1);
-    }
+    if (!midi_ctl_held_end(&rt->echo_ctls, out, 0))
+        return false;
     for (int p = 0; rt->echo_count > 0 && p <= SEQ_NOTE_MAX; p++) {
         if (!rt->echo_on[p])
             continue;
@@ -1997,11 +2412,8 @@ static bool echo_push_rt(SEQ_TRACK_RT *rt, MIDI_BUF *mix,
     if (type == MIDI_NOTE_ON) {
         rt->echo_on[msg[1] & 0x7F] = (uint8_t)(channel + 1);
         rt->echo_count++;
-    } else if (type == MIDI_CC && (msg[1] & 0x7F) == SEQ_CC_SUSTAIN) {
-        if ((msg[2] & 0x7F) >= 64)
-            rt->echo_pedals |= (uint16_t)(1U << channel);
-        else
-            rt->echo_pedals &= (uint16_t)~(1U << channel);
+    } else {
+        midi_ctl_held_msg(&rt->echo_ctls, msg);
     }
     return true;
 }
@@ -2036,21 +2448,34 @@ static void echo_rt(SEQ_TRACK_RT *rt, const MIDI_BUF *in, MIDI_BUF *out,
     midi_buf_merge(out, &mixed, 1);
 }
 
-// the clip's notes at ticks first..last, looping, and the note-offs due by
-// last
+// the clip's events at ticks first..last, looping, and the note-offs due by
+// last. Its controllers' values go ahead at each pass's start and where a
+// chase waits
 static void clip_play_rt(SEQ_TRACK_RT *rt, const SEQ_CYCLE *c,
                          const SEQ_COMPILED *clip, int64_t first,
                          int64_t last) {
     int64_t ticks = clip->ticks;
     for (int64_t at = first; at <= last;) {
         int64_t base = div_floor(at, ticks) * ticks;
+        if (at == base || rt->chase != SEQ_CHASE_NONE) {
+            notes_off_until_rt(rt, c, at);
+            ctls_chase_rt(rt, c, clip, at);
+        }
         for (size_t i = events_first_at(clip->events, clip->count,
                                         (uint32_t)(at - base));
              i < clip->count && base + clip->events[i].start <= last; i++) {
-            int64_t tick = base + clip->events[i].start;
+            const SEQ_EVENT *ev = &clip->events[i];
+            int64_t tick = base + ev->start;
             notes_off_until_rt(rt, c, tick);
-            if (!rec_hides_rt(rt, clip, &clip->events[i]))
-                note_on_rt(rt, c, &clip->events[i], tick);
+            int slot = ctl_slot(ev);
+            if (rec_hides_rt(rt, clip, ev) ||
+                (slot >= 0 && ctl_moves_rt(rt, slot, tick)))
+                continue;
+            if (slot < 0)
+                note_on_rt(rt, c, ev, tick);
+            else
+                ctl_send_rt(rt, c->out, slot, ev->value,
+                            tick_offset(rt, c, tick));
         }
         at = base + ticks;
     }
@@ -2074,7 +2499,7 @@ static void clip_run_rt(SEQ_TRACK_RT *rt, const SEQ_CYCLE *c,
         clip_play_rt(rt, c, clip, first, last);
     if (!end)
         return;
-    rt->end_pending = !notes_end_rt(rt, c->out, tick_offset(rt, c, to));
+    rt->end_pending = !sound_end_rt(rt, c->out, tick_offset(rt, c, to));
     rec_close_rt(rt, c, tick_beat(rt, c, to));
     rt->clip_uid = 0;
 }
@@ -2186,7 +2611,7 @@ static bool request_do_rt(SEQ_TRACK_RT *rt, const SEQ_CYCLE *c,
         return false;
     }
     rt->end_pending =
-        !notes_end_rt(rt, c->out, transport_offset_at(c->pos, at));
+        !sound_end_rt(rt, c->out, transport_offset_at(c->pos, at));
     rec_close_rt(rt, c, at);
     rt->clip_uid = req.kind == SEQ_REQ_STOP ? 0 : req.clip_uid;
     rt->anchor = at;
@@ -2223,12 +2648,25 @@ static void track_cycle_rt(SEQ_TRACK_RT *rt, const SEQ_PLAN *plan,
                    .channel = (uint8_t)channel};
     // what a full out kept from ending: nothing started after it in that
     // cycle (out stayed full), so all that sounds goes. The ends from here to
-    // the cycle's first note-on are at most one note-off a pitch: they fit
+    // the cycle's first event are at most one note-off a pitch and one message
+    // a resting controller: they fit
     if (rt->end_pending)
-        rt->end_pending = !notes_end_rt(rt, out, 0);
-    // with the ends above, at most two messages a pitch: they fit
+        rt->end_pending = !sound_end_rt(rt, out, 0);
+    // the clip's values go out again after what the echo puts to rest
+    if (!echo && midi_ctl_held_any(&rt->echo_ctls))
+        rt->chase = SEQ_CHASE_ALL;
+    // with the ends above, at most two messages a pitch and three controllers
+    // a channel: they fit
     if (!echo)
         echo_end_rt(rt, out);
+    if (rt->channel != channel) {
+        midi_ctl_held_end(&rt->echo_ctls, out, 0);
+        ctls_rest_rt(rt, out, 0);
+        for (int i = 0; i < SEQ_CTLS; i++)
+            rt->ctl_sent[i] = NAN;
+        rt->channel = (uint8_t)channel;
+        rt->chase = SEQ_CHASE_ALL;
+    }
 
     const SEQ_COMPILED *clip = track_plan_find(plan, rt->clip_uid);
     if (!clip)
@@ -2240,6 +2678,10 @@ static void track_cycle_rt(SEQ_TRACK_RT *rt, const SEQ_PLAN *plan,
     request_check_rt(rt, plan, armed);
     if (plan && plan->gen != rt->plan_seen) {
         notes_check_rt(rt, clip, out);
+        if (!clip)
+            ctls_rest_rt(rt, out, 0);
+        if (rt->chase == SEQ_CHASE_NONE)
+            rt->chase = SEQ_CHASE_CHANGED;
         rt->plan_seen = plan->gen;
     }
     // Loop turned off: the pass that holds the next tick is the last, none
@@ -2256,8 +2698,10 @@ static void track_cycle_rt(SEQ_TRACK_RT *rt, const SEQ_PLAN *plan,
     bool jumped = pos->rolling && rt->rolling &&
                   (pos->grid_from != rt->grid_to ||
                    pos->music.beat_type != rt->beat_type);
-    if (!pos->rolling || jumped || mute)
-        notes_end_rt(rt, out, 0);
+    if (!pos->rolling || jumped || mute) {
+        sound_end_rt(rt, out, 0);
+        rt->chase = SEQ_CHASE_ALL;
+    }
     if (!pos->rolling || jumped)
         rec_abort_rt(rt, plan);
     else if (!armed)
@@ -2318,7 +2762,7 @@ static bool track_process_rt(void *arg, NFRAMES_T nframes) {
     if (atomic_load(&rt->halt)) {
         // the edges' delays would hold the note-offs past the last cycle
         graph_port_midi_flush_rt(rt->out);
-        bool ended = notes_end_rt(rt, out, 0);
+        bool ended = sound_end_rt(rt, out, 0);
         if (echo_end_rt(rt, out) && ended)
             atomic_store(&rt->halted, true);
         return true;
@@ -2326,9 +2770,10 @@ static bool track_process_rt(void *arg, NFRAMES_T nframes) {
     track_cycle_rt(rt, plan, out, graph_port_midi_rt(rt->in), nframes);
     play_publish_rt(rt);
     if (rt->clip_uid == 0 && rt->queued.kind == SEQ_REQ_NONE &&
-        rt->sounding == 0)
+        rt->sounding == 0 && rt->ctl_off_count == 0)
         atomic_store(&rt->idle_at, rt->reqs_taken);
-    atomic_store(&rt->echo_held, rt->echo_count > 0 || rt->echo_pedals != 0);
+    atomic_store(&rt->echo_held, rt->echo_count > 0 ||
+                                     midi_ctl_held_any(&rt->echo_ctls));
     // a halt set while the cycle ran may have read the old echo_held
     if (atomic_load(&rt->halt))
         echo_end_rt(rt, out);
@@ -2400,21 +2845,41 @@ static bool takes_drain(SEQ_TRACK_RT *rt) {
     }
 }
 
-// the ids of the clip's notes the ERASE takes name, into ids when it is not
+static bool take_erases(const SEQ_TAKE *take, const SEQ_EVENT *ev) {
+    return take->kind == SEQ_TAKE_ERASE ? ev->id <= take->id_max
+                                        : ctl_slot(ev) == take->number;
+}
+
+// a later take erases the recorded point takes[at]
+static bool point_erased(const SEQ_TAKE *takes, size_t count, size_t at) {
+    const SEQ_TAKE *point = &takes[at];
+    for (size_t t = at + 1; t < count; t++) {
+        const SEQ_TAKE *take = &takes[t];
+        if (take->kind == SEQ_TAKE_ERASE_CTL &&
+            take->clip_uid == point->clip_uid &&
+            take->number == point->number && point->start >= take->start &&
+            point->start - take->start < take->length)
+            return true;
+    }
+    return false;
+}
+
+// the ids of the clip's events the erasing takes name, into ids when it is not
 // NULL. Returns how many, one counted as often as it is named
 static size_t takes_erased(const SEQ_CLIP *clip, const SEQ_TAKE *takes,
                            size_t count, uint32_t *ids) {
     size_t n = 0;
     for (size_t t = 0; t < count; t++) {
         const SEQ_TAKE *take = &takes[t];
-        if (take->clip_uid != clip->item.uid || take->kind != SEQ_TAKE_ERASE)
+        if (take->clip_uid != clip->item.uid ||
+            (take->kind != SEQ_TAKE_ERASE && take->kind != SEQ_TAKE_ERASE_CTL))
             continue;
         uint64_t to = (uint64_t)take->start + take->length;
         for (size_t i = events_first_at(clip->events, clip->event_count,
                                         take->start);
              i < clip->event_count && clip->events[i].start < to; i++) {
             const SEQ_EVENT *ev = &clip->events[i];
-            if (ev->kind != SEQ_EVENT_NOTE || ev->id > take->id_max)
+            if (!take_erases(take, ev))
                 continue;
             if (ids)
                 ids[n] = ev->id;
@@ -2424,8 +2889,8 @@ static size_t takes_erased(const SEQ_CLIP *clip, const SEQ_TAKE *takes,
     return n;
 }
 
-// the pending takes of the clip with uid as one edit: its recorded notes in,
-// the notes Replace erased out. Done takes get clip_uid 0, also those of a
+// the pending takes of the clip with uid as one edit: what was recorded in,
+// what the recording erased out. Done takes get clip_uid 0, also those of a
 // clip that is gone. -1 when an allocation failed, they stay
 static int takes_apply(SEQUENCER *seq, SEQ_TRACK_RT *rt, uint32_t uid) {
     int clip_id = store_find_uid(&seq->clips, uid);
@@ -2434,14 +2899,15 @@ static int takes_apply(SEQUENCER *seq, SEQ_TRACK_RT *rt, uint32_t uid) {
     uint32_t *ids = NULL;
     int ret = -1;
     if (clip) {
-        size_t notes = 0;
+        size_t taken = 0;
         for (size_t t = 0; t < rt->pending_count; t++)
-            notes += rt->pending[t].clip_uid == uid &&
-                     rt->pending[t].kind == SEQ_TAKE_NOTE;
+            taken += rt->pending[t].clip_uid == uid &&
+                     (rt->pending[t].kind == SEQ_TAKE_NOTE ||
+                      rt->pending[t].kind == SEQ_TAKE_POINT);
         size_t erased =
             takes_erased(clip, rt->pending, rt->pending_count, NULL);
         ids = malloc(sizeof(uint32_t) * (erased + 1));
-        edits = malloc(sizeof(SEQ_EDIT) * (erased + notes + 1));
+        edits = malloc(sizeof(SEQ_EDIT) * (erased + taken + 1));
         if (!ids || !edits)
             goto done;
         takes_erased(clip, rt->pending, rt->pending_count, ids);
@@ -2453,14 +2919,20 @@ static int takes_apply(SEQUENCER *seq, SEQ_TRACK_RT *rt, uint32_t uid) {
                                         .event = {.id = ids[i]}};
         for (size_t t = 0; t < rt->pending_count; t++) {
             const SEQ_TAKE *take = &rt->pending[t];
-            if (take->clip_uid != uid || take->kind != SEQ_TAKE_NOTE)
+            if (take->clip_uid != uid)
                 continue;
-            edits[n++] = (SEQ_EDIT){.op = SEQ_EDIT_INSERT,
-                                    .event = {.start = take->start,
-                                              .length = take->length,
-                                              .kind = SEQ_EVENT_NOTE,
-                                              .number = take->pitch,
-                                              .value = take->velocity}};
+            if (take->kind == SEQ_TAKE_POINT &&
+                !point_erased(rt->pending, rt->pending_count, t))
+                edits[n++] = (SEQ_EDIT){
+                    .op = SEQ_EDIT_INSERT,
+                    .event = ctl_point(take->number, take->start, take->value)};
+            if (take->kind == SEQ_TAKE_NOTE)
+                edits[n++] = (SEQ_EDIT){.op = SEQ_EDIT_INSERT,
+                                        .event = {.start = take->start,
+                                                  .length = take->length,
+                                                  .kind = SEQ_EVENT_NOTE,
+                                                  .number = take->number,
+                                                  .value = take->value}};
         }
         if (seq_events_edit(seq, clip_id, edits, n, true) ==
             SEQ_EVENTS_ERR_ALLOC)

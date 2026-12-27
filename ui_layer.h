@@ -178,11 +178,12 @@ uint32_t ui_layer_context_latency(UI_LAYER* ui_layer, ContextId context);
 
 // SEQUENCER EVENTS - pass-throughs to app_intrf's nav_cx_seq_* /
 // nav_cx_playhead, see data_seq.h.
-// the context's events overlapping [from, to) whose kind is in kinds: how
-// many match, up to cap written to out
+// the context's events overlapping [from, to) whose kind is in kinds and whose
+// number is number (or any): how many match, up to cap written to out
 size_t ui_layer_context_seq_query(UI_LAYER *ui_layer, ContextId context,
                                   uint32_t from, uint32_t to, uint32_t kinds,
-                                  DataSeqEvent *out, size_t cap);
+                                  uint32_t number, DataSeqEvent *out,
+                                  size_t cap);
 // apply a batch of edits, all or none, reconciled before it returns
 DataActionResult ui_layer_context_seq_edit(UI_LAYER *ui_layer,
                                            ContextId context,

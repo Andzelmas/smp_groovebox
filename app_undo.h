@@ -77,7 +77,7 @@ void app_undo_name(APP_UNDO *undo, UNDO_OWNER owner);
 // whether two graph ports / two backend ports are linked
 void app_undo_graph_link(APP_UNDO *undo, uint64_t key_a, uint64_t key_b);
 void app_undo_backend_link(APP_UNDO *undo, uint64_t key_a, uint64_t key_b);
-// what a change of a clip's notes touched, as seq_events_watch reports it -
+// what a change of a clip's events touched, as seq_events_watch reports it -
 // after the change
 void app_undo_notes(APP_UNDO *undo, uint32_t clip_uid,
                     const SEQ_TOUCHED *touched, size_t count);

@@ -1,5 +1,6 @@
 #include "ui_nav.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 // NULL when context is not valid or has no name
@@ -639,7 +640,6 @@ bool ui_nav_list_session_toggle_linked(UI_NAV_LIST_SESSION *session){
     return true;
 }
 
-#define UI_NAV_NOTE_KINDS DATA_SEQ_KIND_BIT(DATA_SEQ_NOTE)
 #define UI_NAV_PITCH_MAX 127
 #define UI_NAV_VELOCITY_MAX 127
 
@@ -666,12 +666,14 @@ static uint64_t ui_nav_note_end(const DataSeqEvent *ev){
     return (uint64_t)ev->start + ui_nav_note_length(ev);
 }
 
-void ui_nav_note_iter_init(UI_NAV_NOTE_ITER *it, UI_LAYER *ui_layer, ContextId clip,
-                           uint32_t from, uint32_t to){
+void ui_nav_event_iter_init(UI_NAV_EVENT_ITER *it, UI_LAYER *ui_layer, ContextId clip,
+                            uint32_t from, uint32_t to, uint32_t kinds, uint32_t number){
     if(!it)
         return;
     it->ui_layer = ui_layer;
     it->clip = clip;
+    it->kinds = kinds;
+    it->number = number;
     it->to = to;
     it->page_from = from < to ? from : to;
     it->span = to - it->page_from;
@@ -682,43 +684,44 @@ void ui_nav_note_iter_init(UI_NAV_NOTE_ITER *it, UI_LAYER *ui_layer, ContextId c
 }
 
 // read the next page. false when none is left. A full page holds the first
-// notes in order: the next starts at the last one read, spanning the ticks
+// events in order: the next starts at the last one read, spanning the ticks
 // this one filled
-static bool ui_nav_note_iter_page(UI_NAV_NOTE_ITER *it){
+static bool ui_nav_event_iter_page(UI_NAV_EVENT_ITER *it){
     uint32_t from = it->page_from;
     if(from >= it->to)
         return false;
     uint32_t to = it->to - from > it->span ? from + it->span : it->to;
     size_t total = ui_layer_context_seq_query(it->ui_layer, it->clip, from, to,
-                                              UI_NAV_NOTE_KINDS, it->page, UI_NAV_NOTE_PAGE);
+                                              it->kinds, it->number, it->page,
+                                              UI_NAV_EVENT_PAGE);
     it->at = 0;
-    if(total <= UI_NAV_NOTE_PAGE){
+    if(total <= UI_NAV_EVENT_PAGE){
         it->count = total;
         it->page_from = to;
-        if(total < UI_NAV_NOTE_PAGE / 2 && it->span <= UINT32_MAX / 2)
+        if(total < UI_NAV_EVENT_PAGE / 2 && it->span <= UINT32_MAX / 2)
             it->span *= 2;
         return true;
     }
-    it->count = UI_NAV_NOTE_PAGE;
-    uint32_t last_start = it->page[UI_NAV_NOTE_PAGE - 1].start;
+    it->count = UI_NAV_EVENT_PAGE;
+    uint32_t last_start = it->page[UI_NAV_EVENT_PAGE - 1].start;
     if(last_start > from){
         it->page_from = last_start;
         it->span = last_start - from;
     } else {
-        // more notes overlap from than the store lets: the rest are skipped
+        // more events overlap from than the store lets: the rest are skipped
         it->page_from = from + 1;
         it->span = 1;
     }
     return true;
 }
 
-const DataSeqEvent *ui_nav_note_iter_next(UI_NAV_NOTE_ITER *it){
+const DataSeqEvent *ui_nav_event_iter_next(UI_NAV_EVENT_ITER *it){
     if(!it)
         return NULL;
     for(;;){
         while(it->at < it->count){
             const DataSeqEvent *ev = &it->page[it->at++];
-            // a page starts with notes an earlier one gave
+            // a page starts with events an earlier one gave
             if(ev->start < it->last_start ||
                (ev->start == it->last_start && ev->id <= it->last_id))
                 continue;
@@ -726,9 +729,16 @@ const DataSeqEvent *ui_nav_note_iter_next(UI_NAV_NOTE_ITER *it){
             it->last_id = ev->id;
             return ev;
         }
-        if(!ui_nav_note_iter_page(it))
+        if(!ui_nav_event_iter_page(it))
             return NULL;
     }
+}
+
+// ui_nav_event_iter_init over the notes
+static void ui_nav_notes_walk(UI_NAV_EVENT_ITER *it, UI_LAYER *ui_layer, ContextId clip,
+                              uint32_t from, uint32_t to){
+    ui_nav_event_iter_init(it, ui_layer, clip, from, to, DATA_SEQ_KIND_BIT(DATA_SEQ_NOTE),
+                           DATA_SEQ_NUMBER_ANY);
 }
 
 static uint32_t ui_nav_note_window_step(const UI_NAV_NOTE_WINDOW *window){
@@ -788,10 +798,10 @@ size_t ui_nav_note_window_notes(UI_LAYER *ui_layer, ContextId clip,
                                 size_t cap){
     if(!window || (cap > 0 && !out))
         return 0;
-    UI_NAV_NOTE_ITER it;
-    ui_nav_note_iter_init(&it, ui_layer, clip, window->first, ui_nav_note_window_end(window));
+    UI_NAV_EVENT_ITER it;
+    ui_nav_notes_walk(&it, ui_layer, clip, window->first, ui_nav_note_window_end(window));
     size_t total = 0;
-    for(const DataSeqEvent *ev; (ev = ui_nav_note_iter_next(&it));){
+    for(const DataSeqEvent *ev; (ev = ui_nav_event_iter_next(&it));){
         if(!ui_nav_note_window_shows(window, ev))
             continue;
         if(total < cap)
@@ -826,10 +836,10 @@ size_t ui_nav_note_lanes(UI_LAYER *ui_layer, ContextId clip, const UI_NAV_NOTE_W
     if(!window || (cap > 0 && !out))
         return 0;
     UI_NAV_LANES lanes = {0};
-    UI_NAV_NOTE_ITER it;
-    ui_nav_note_iter_init(&it, ui_layer, clip, 0, ui_nav_note_window_end(window));
+    UI_NAV_EVENT_ITER it;
+    ui_nav_notes_walk(&it, ui_layer, clip, 0, ui_nav_note_window_end(window));
     size_t total = 0;
-    for(const DataSeqEvent *ev; (ev = ui_nav_note_iter_next(&it));){
+    for(const DataSeqEvent *ev; (ev = ui_nav_event_iter_next(&it));){
         uint16_t lane = ui_nav_lane_take(&lanes, ev);
         if(!ui_nav_note_window_shows(window, ev))
             continue;
@@ -844,9 +854,9 @@ bool ui_nav_note_cursor_follow(UI_LAYER *ui_layer, ContextId clip, UI_NAV_NOTE_C
     if(!cursor || cursor->id == 0)
         return false;
     UI_NAV_LANES lanes = {0};
-    UI_NAV_NOTE_ITER it;
-    ui_nav_note_iter_init(&it, ui_layer, clip, 0, UINT32_MAX);
-    for(const DataSeqEvent *ev; (ev = ui_nav_note_iter_next(&it));){
+    UI_NAV_EVENT_ITER it;
+    ui_nav_notes_walk(&it, ui_layer, clip, 0, UINT32_MAX);
+    for(const DataSeqEvent *ev; (ev = ui_nav_event_iter_next(&it));){
         uint16_t lane = ui_nav_lane_take(&lanes, ev);
         if(ev->id != cursor->id)
             continue;
@@ -909,9 +919,9 @@ static size_t ui_nav_notes_read(UI_LAYER *ui_layer, ContextId clip, const uint32
     for(size_t i = 0; i < count; i++)
         edits[i] = (DataSeqEdit){.op = DATA_SEQ_EDIT_REMOVE, .event.id = ids[i]};
     qsort(edits, count, sizeof(DataSeqEdit), ui_nav_edit_id_cmp);
-    UI_NAV_NOTE_ITER it;
-    ui_nav_note_iter_init(&it, ui_layer, clip, 0, ticks);
-    for(const DataSeqEvent *ev; (ev = ui_nav_note_iter_next(&it));){
+    UI_NAV_EVENT_ITER it;
+    ui_nav_notes_walk(&it, ui_layer, clip, 0, ticks);
+    for(const DataSeqEvent *ev; (ev = ui_nav_event_iter_next(&it));){
         DataSeqEdit *edit = ui_nav_edit_find(edits, count, ev, ui_nav_edit_id_cmp);
         if(edit)
             *edit = (DataSeqEdit){DATA_SEQ_EDIT_SET, *ev};
@@ -933,9 +943,9 @@ static size_t ui_nav_notes_replaced(UI_LAYER *ui_layer, ContextId clip, DataSeqE
     for(size_t i = 0; i < n; i++)
         places[i] = edits[i];
     qsort(places, n, sizeof(DataSeqEdit), ui_nav_edit_place_cmp);
-    UI_NAV_NOTE_ITER it;
-    ui_nav_note_iter_init(&it, ui_layer, clip, 0, UINT32_MAX);
-    for(const DataSeqEvent *ev; (ev = ui_nav_note_iter_next(&it));){
+    UI_NAV_EVENT_ITER it;
+    ui_nav_notes_walk(&it, ui_layer, clip, 0, UINT32_MAX);
+    for(const DataSeqEvent *ev; (ev = ui_nav_event_iter_next(&it));){
         if(ui_nav_edit_find(edits, n, ev, ui_nav_edit_id_cmp))
             continue;
         // one note at most has a place
@@ -1026,9 +1036,9 @@ static size_t ui_nav_lane_scan(UI_LAYER *ui_layer, ContextId clip, uint16_t lane
     *scan = (UI_NAV_LANE_SCAN){.next = UINT32_MAX};
     size_t n = 0;
     UI_NAV_LANES lanes = {0};
-    UI_NAV_NOTE_ITER it;
-    ui_nav_note_iter_init(&it, ui_layer, clip, 0, UINT32_MAX);
-    for(const DataSeqEvent *ev; (ev = ui_nav_note_iter_next(&it));){
+    UI_NAV_EVENT_ITER it;
+    ui_nav_notes_walk(&it, ui_layer, clip, 0, UINT32_MAX);
+    for(const DataSeqEvent *ev; (ev = ui_nav_event_iter_next(&it));){
         uint16_t shown = ui_nav_lane_take(&lanes, ev);
         if(ev->start > tick){
             if(shown != lane)
@@ -1158,6 +1168,17 @@ static uint32_t ui_nav_frame_step(const UI_NAV_NOTE_FRAME *frame){
     return frame->step ? frame->step : 1;
 }
 
+static uint32_t ui_nav_cursor_row_tick(const UI_NAV_NOTE_SESSION *session){
+    return session->cursor.tick - session->cursor.tick % ui_nav_frame_step(&session->frame);
+}
+
+// one past the last tick of the cursor's row
+static uint32_t ui_nav_cursor_row_end(const UI_NAV_NOTE_SESSION *session){
+    uint32_t from = ui_nav_cursor_row_tick(session);
+    uint32_t step = ui_nav_frame_step(&session->frame);
+    return from < UINT32_MAX - step ? from + step : UINT32_MAX;
+}
+
 bool ui_nav_note_session_open(UI_LAYER *ui_layer, UI_NAV_NOTE_SESSION *session,
                               ContextId clip){
     DataSeqPlayhead playhead;
@@ -1173,10 +1194,10 @@ bool ui_nav_note_session_open(UI_LAYER *ui_layer, UI_NAV_NOTE_SESSION *session,
 }
 
 static size_t ui_nav_notes_past(UI_LAYER *ui_layer, ContextId clip, uint32_t length){
-    UI_NAV_NOTE_ITER it;
-    ui_nav_note_iter_init(&it, ui_layer, clip, length, UINT32_MAX);
+    UI_NAV_EVENT_ITER it;
+    ui_nav_notes_walk(&it, ui_layer, clip, length, UINT32_MAX);
     size_t count = 0;
-    for(const DataSeqEvent *ev; (ev = ui_nav_note_iter_next(&it));)
+    for(const DataSeqEvent *ev; (ev = ui_nav_event_iter_next(&it));)
         count += ev->start >= length;
     return count;
 }
@@ -1292,8 +1313,8 @@ DataActionResult ui_nav_note_session_velocity(UI_LAYER *ui_layer,
     DataActionResult result = ui_nav_notes_shift(ui_layer, session->clip, &at->id, 1, &shift,
                                                  edits);
     if(result == DATA_ACTION_OK){
-        at->value = (int32_t)ui_nav_note_velocity(at) + shift.velocity;
-        session->velocity = at->value;
+        session->velocity = (int32_t)ui_nav_note_velocity(at) + shift.velocity;
+        at->value = session->velocity;
     }
     return result;
 }
@@ -1351,6 +1372,63 @@ DataActionResult ui_nav_note_session_delete(UI_LAYER *ui_layer, UI_NAV_NOTE_SESS
     return result;
 }
 
+// a column's index among all a clip can have: the lanes, the CCs, the other
+// controllers. UI_NAV_COLUMNS_MAX for one it can not have
+static size_t ui_nav_column_slot(UI_NAV_COLUMN column){
+    size_t slot = UI_NAV_COLUMNS_MAX;
+    if(column.kind == DATA_SEQ_NOTE){
+        if(column.lane < DATA_SEQ_LANES && column.number == 0)
+            slot = column.lane;
+    } else if(column.kind == DATA_SEQ_CC){
+        if(column.number < DATA_SEQ_CCS && column.lane == 0)
+            slot = (size_t)DATA_SEQ_LANES + column.number;
+    } else if(column.kind <= DATA_SEQ_PROGRAM && column.number == 0 && column.lane == 0)
+        slot = (size_t)DATA_SEQ_LANES + DATA_SEQ_CCS + (column.kind - DATA_SEQ_PITCH_BEND);
+    return slot;
+}
+
+static UI_NAV_COLUMN ui_nav_column_of_slot(size_t slot){
+    if(slot < DATA_SEQ_LANES)
+        return (UI_NAV_COLUMN){.kind = DATA_SEQ_NOTE, .lane = (uint16_t)slot};
+    slot -= DATA_SEQ_LANES;
+    if(slot < DATA_SEQ_CCS)
+        return (UI_NAV_COLUMN){.kind = DATA_SEQ_CC, .number = (uint16_t)slot};
+    return (UI_NAV_COLUMN){.kind = (uint16_t)(DATA_SEQ_PITCH_BEND + slot - DATA_SEQ_CCS)};
+}
+
+DataActionResult ui_nav_note_session_point_set(UI_LAYER *ui_layer,
+                                               const UI_NAV_NOTE_SESSION *session,
+                                               uint16_t kind, uint16_t number,
+                                               const float *value){
+    UI_NAV_COLUMN column = {.kind = kind, .number = number};
+    if(!session || kind == DATA_SEQ_NOTE || ui_nav_column_slot(column) == UI_NAV_COLUMNS_MAX)
+        return DATA_ACTION_ERR_INVALID;
+    ContextId clip = session->clip;
+    uint32_t from = ui_nav_cursor_row_tick(session);
+    uint32_t to = ui_nav_cursor_row_end(session);
+    size_t count = ui_layer_context_seq_query(ui_layer, clip, from, to, DATA_SEQ_KIND_BIT(kind),
+                                              number, NULL, 0);
+    DataSeqEdit *edits = malloc((count + 1) * sizeof(DataSeqEdit));
+    if(!edits)
+        return DATA_ACTION_ERR_DATA;
+    UI_NAV_EVENT_ITER it;
+    ui_nav_event_iter_init(&it, ui_layer, clip, from, to, DATA_SEQ_KIND_BIT(kind), number);
+    size_t n = 0;
+    for(const DataSeqEvent *ev; n < count && (ev = ui_nav_event_iter_next(&it));)
+        edits[n++] = (DataSeqEdit){DATA_SEQ_EDIT_REMOVE, *ev};
+    if(value)
+        edits[n++] = (DataSeqEdit){.op = DATA_SEQ_EDIT_INSERT,
+                                   .event = {.start = from,
+                                             .kind = kind,
+                                             .number = number,
+                                             .value = *value}};
+    DataActionResult result = DATA_ACTION_OK;
+    if(n > 0)
+        result = ui_layer_context_seq_edit(ui_layer, clip, edits, n);
+    free(edits);
+    return result;
+}
+
 UI_NAV_NOTE_POSITION ui_nav_note_position(const UI_NAV_NOTE_FRAME *frame, uint32_t tick){
     uint32_t beat = frame->beat ? frame->beat : DATA_SEQ_PPQ;
     uint32_t bar = frame->bar ? frame->bar : 4 * beat;
@@ -1379,86 +1457,232 @@ void ui_nav_tracker_close(UI_LAYER *ui_layer, UI_STATE *state, UiPurpose purpose
                           UI_NAV_TRACKER *tracker){
     if(!tracker || tracker->notes.clip == CONTEXT_ID_INVALID)
         return;
-    // the next layout makes these again
-    UI_NAV_TRACKER kept = *tracker;
-    kept.notes.frame = (UI_NAV_NOTE_FRAME){0};
-    kept.lanes = 0;
-    kept.count = 0;
-    ui_layer_state_memo_set(ui_layer, state, kept.notes.clip, purpose, 0, &kept, sizeof(kept));
-    ui_layer_state_entry_remove(state, kept.notes.clip, purpose);
+    // the next layout makes it again
+    tracker->notes.frame = (UI_NAV_NOTE_FRAME){0};
+    ContextId clip = tracker->notes.clip;
+    ui_layer_state_memo_set(ui_layer, state, clip, purpose, 0, tracker, sizeof(*tracker));
+    ui_layer_state_entry_remove(state, clip, purpose);
     *tracker = (UI_NAV_TRACKER){0};
 }
 
-bool ui_nav_tracker_layout(UI_LAYER *ui_layer, UI_NAV_TRACKER *tracker, uint32_t rows,
-                           uint32_t lanes, UI_NAV_TRACKER_CELL *cells, UI_NAV_NOTE_LANE *notes,
-                           size_t cap){
-    if(!tracker || !cells || rows == 0 || lanes == 0 || (cap > 0 && !notes))
-        return false;
-    UI_NAV_NOTE_SESSION *s = &tracker->notes;
-    if(!ui_nav_note_session_layout(ui_layer, s, rows))
-        return false;
-    UI_NAV_NOTE_FRAME *f = &s->frame;
-    UI_NAV_NOTE_CURSOR *cur = &s->cursor;
-    const UI_NAV_NOTE_WINDOW *w = &s->window;
-    if(lanes > DATA_SEQ_LANES)
-        lanes = DATA_SEQ_LANES;
-    if(cur->lane >= DATA_SEQ_LANES)
-        cur->lane = DATA_SEQ_LANES - 1;
-    if(cur->lane < tracker->first_lane)
-        tracker->first_lane = cur->lane;
-    else if(cur->lane >= tracker->first_lane + lanes)
-        tracker->first_lane = (uint16_t)(cur->lane - lanes + 1);
-    if(tracker->first_lane + lanes > DATA_SEQ_LANES)
-        tracker->first_lane = (uint16_t)(DATA_SEQ_LANES - lanes);
-    tracker->lanes = lanes;
+size_t ui_nav_tracker_column_find(const UI_NAV_TRACKER *tracker, UI_NAV_COLUMN column){
+    for(size_t i = 0; tracker && i < tracker->column_count; i++){
+        const UI_NAV_COLUMN *open = &tracker->columns[i];
+        if(open->kind == column.kind && open->number == column.number &&
+           open->lane == column.lane)
+            return i;
+    }
+    return SIZE_MAX;
+}
 
-    tracker->count = ui_nav_note_lanes(ui_layer, s->clip, w, notes, cap);
-    size_t laid = tracker->count < cap ? tracker->count : cap;
-    for(size_t i = 0; i < (size_t)f->rows * lanes; i++)
-        cells[i] = (UI_NAV_TRACKER_CELL){0};
-    const UI_NAV_NOTE_LANE *at = NULL;
-    for(size_t i = 0; i < laid; i++){
-        const UI_NAV_NOTE_LANE *nl = &notes[i];
-        if(nl->lane < tracker->first_lane || nl->lane >= tracker->first_lane + lanes)
-            continue;
-        uint32_t column = nl->lane - tracker->first_lane;
-        uint32_t row = 0;
-        // a note starting above the window sounds on from its first row
-        if(ui_nav_note_window_row(w, nl->note.start, &row, NULL)){
-            if(row >= f->rows)
-                continue;
-            UI_NAV_TRACKER_CELL *cell = &cells[(size_t)row * lanes + column];
-            if(cell->note)
-                cell->more = true;
-            else
-                cell->note = nl;
-            if(nl->note.id == cur->id && row == f->cursor_row && nl->lane == cur->lane)
-                at = nl;
-            row++;
-        }
-        uint64_t end = ui_nav_note_end(&nl->note);
-        for(; row < f->rows && w->first + (uint64_t)row * f->step < end; row++)
-            cells[(size_t)row * lanes + column].sounds = true;
+const UI_NAV_COLUMN *ui_nav_tracker_cursor_column(const UI_NAV_TRACKER *tracker){
+    return tracker && tracker->cursor_column < tracker->column_count
+               ? &tracker->columns[tracker->cursor_column]
+               : NULL;
+}
+
+// the cursor in the column at index at, on no note until the next layout
+static void ui_nav_tracker_cursor_put(UI_NAV_TRACKER *tracker, size_t at){
+    tracker->cursor_column = at;
+    tracker->notes.cursor.id = 0;
+    tracker->notes.frame.at = (DataSeqEvent){0};
+}
+
+// column is not open and one a clip can have, so there is room for it
+static void ui_nav_tracker_column_insert(UI_NAV_TRACKER *tracker, UI_NAV_COLUMN column,
+                                         size_t at){
+    UI_NAV_COLUMN *place = &tracker->columns[at];
+    memmove(place + 1, place, (tracker->column_count - at) * sizeof(*place));
+    *place = column;
+    if(tracker->column_count++ > 0 && at <= tracker->cursor_column)
+        tracker->cursor_column++;
+}
+
+bool ui_nav_tracker_column_open(UI_NAV_TRACKER *tracker, UI_NAV_COLUMN column, size_t at){
+    if(!tracker || ui_nav_column_slot(column) == UI_NAV_COLUMNS_MAX)
+        return false;
+    size_t open = ui_nav_tracker_column_find(tracker, column);
+    if(open == SIZE_MAX){
+        open = at < tracker->column_count ? at : tracker->column_count;
+        ui_nav_tracker_column_insert(tracker, column, open);
     }
-    if(!at)
-        at = cells[(size_t)f->cursor_row * lanes + (cur->lane - tracker->first_lane)].note;
-    if(at){
-        f->at = at->note;
-        cur->id = at->note.id;
-        cur->tick = at->note.start;
-    } else {
-        cur->id = 0;
-        cur->tick = w->first + f->cursor_row * f->step;
-    }
+    ui_nav_tracker_cursor_put(tracker, open);
     return true;
 }
 
-void ui_nav_tracker_lane(UI_NAV_TRACKER *tracker, int by){
+bool ui_nav_tracker_column_close(UI_NAV_TRACKER *tracker, size_t at){
+    if(!tracker || at >= tracker->column_count || tracker->column_count == 1)
+        return false;
+    UI_NAV_COLUMN *place = &tracker->columns[at];
+    tracker->column_count--;
+    memmove(place, place + 1, (tracker->column_count - at) * sizeof(*place));
+    if(at < tracker->cursor_column)
+        tracker->cursor_column--;
+    else if(at == tracker->cursor_column)
+        ui_nav_tracker_cursor_put(tracker, at < tracker->column_count ? at : at - 1);
+    return true;
+}
+
+void ui_nav_tracker_column_go(UI_NAV_TRACKER *tracker, int64_t at){
+    if(!tracker || tracker->column_count == 0)
+        return;
+    ui_nav_tracker_cursor_put(tracker,
+                              (size_t)ui_nav_clamp(at, 0, (int64_t)tracker->column_count - 1));
+    ui_nav_note_session_move(&tracker->notes, 0, 0);
+}
+
+// where ui_nav_tracker_columns_open_used opens column
+static size_t ui_nav_tracker_column_place(const UI_NAV_TRACKER *tracker, UI_NAV_COLUMN column){
+    size_t first_lane = tracker->column_count;
+    size_t lower = SIZE_MAX;
+    for(size_t i = 0; i < tracker->column_count; i++){
+        const UI_NAV_COLUMN *open = &tracker->columns[i];
+        if(open->kind != DATA_SEQ_NOTE)
+            continue;
+        if(first_lane == tracker->column_count)
+            first_lane = i;
+        // a controller's lane is 0, so none is lower
+        if(open->lane < column.lane &&
+           (lower == SIZE_MAX || open->lane > tracker->columns[lower].lane))
+            lower = i;
+    }
+    return lower == SIZE_MAX ? first_lane : lower + 1;
+}
+
+void ui_nav_tracker_columns_open_used(UI_LAYER *ui_layer, UI_NAV_TRACKER *tracker,
+                                      uint32_t kinds){
     if(!tracker)
         return;
+    ContextId clip = tracker->notes.clip;
+    bool used[UI_NAV_COLUMNS_MAX + 1] = {0}; // the last for what no column shows
+    UI_NAV_LANES lanes = {0};
+    UI_NAV_EVENT_ITER it;
+    ui_nav_event_iter_init(&it, ui_layer, clip, 0, ui_nav_clip_ticks(ui_layer, clip), kinds,
+                           DATA_SEQ_NUMBER_ANY);
+    for(const DataSeqEvent *ev; (ev = ui_nav_event_iter_next(&it));){
+        UI_NAV_COLUMN column = {.kind = ev->kind};
+        if(ev->kind == DATA_SEQ_NOTE)
+            column.lane = ui_nav_lane_take(&lanes, ev);
+        else
+            column.number = ev->number;
+        used[ui_nav_column_slot(column)] = true;
+    }
+    for(size_t slot = 0; slot < UI_NAV_COLUMNS_MAX; slot++){
+        UI_NAV_COLUMN column = ui_nav_column_of_slot(slot);
+        if(used[slot] && ui_nav_tracker_column_find(tracker, column) == SIZE_MAX)
+            ui_nav_tracker_column_insert(tracker, column,
+                                         ui_nav_tracker_column_place(tracker, column));
+    }
+}
+
+size_t ui_nav_column_events(UI_LAYER *ui_layer, ContextId clip, UI_NAV_COLUMN column){
+    if(ui_nav_column_slot(column) == UI_NAV_COLUMNS_MAX)
+        return 0;
+    uint32_t ticks = ui_nav_clip_ticks(ui_layer, clip);
+    if(column.kind != DATA_SEQ_NOTE)
+        return ui_layer_context_seq_query(ui_layer, clip, 0, ticks,
+                                          DATA_SEQ_KIND_BIT(column.kind), column.number, NULL, 0);
+    size_t count = 0;
+    UI_NAV_LANES lanes = {0};
+    UI_NAV_EVENT_ITER it;
+    ui_nav_notes_walk(&it, ui_layer, clip, 0, ticks);
+    for(const DataSeqEvent *ev; (ev = ui_nav_event_iter_next(&it));)
+        count += ui_nav_lane_take(&lanes, ev) == column.lane;
+    return count;
+}
+
+// the note starting in the cursor's row and lane: the cursor's own, else the
+// first. id 0 for none
+static DataSeqEvent ui_nav_cursor_note(UI_LAYER *ui_layer, const UI_NAV_NOTE_SESSION *session){
+    const UI_NAV_NOTE_CURSOR *cur = &session->cursor;
+    uint32_t from = ui_nav_cursor_row_tick(session);
+    DataSeqEvent at = {0};
+    UI_NAV_LANES lanes = {0};
+    UI_NAV_EVENT_ITER it;
+    ui_nav_notes_walk(&it, ui_layer, session->clip, 0, ui_nav_cursor_row_end(session));
+    for(const DataSeqEvent *ev; (ev = ui_nav_event_iter_next(&it));){
+        uint16_t lane = ui_nav_lane_take(&lanes, ev);
+        if(lane == cur->lane && ev->start >= from && (!at.id || ev->id == cur->id))
+            at = *ev;
+    }
+    return at;
+}
+
+bool ui_nav_tracker_layout(UI_LAYER *ui_layer, UI_NAV_TRACKER *tracker, uint32_t rows){
+    if(!tracker || rows == 0 || !ui_nav_note_session_layout(ui_layer, &tracker->notes, rows))
+        return false;
     UI_NAV_NOTE_SESSION *s = &tracker->notes;
-    s->cursor.lane = (uint16_t)ui_nav_clamp((int64_t)s->cursor.lane + by, 0, DATA_SEQ_LANES - 1);
-    ui_nav_note_session_move(s, 0, 0);
+    UI_NAV_NOTE_CURSOR *cur = &s->cursor;
+    if(cur->id){
+        UI_NAV_COLUMN shown_in = {.kind = DATA_SEQ_NOTE, .lane = cur->lane};
+        size_t at = ui_nav_tracker_column_find(tracker, shown_in);
+        if(at != SIZE_MAX)
+            tracker->cursor_column = at;
+    }
+    const UI_NAV_COLUMN *column = ui_nav_tracker_cursor_column(tracker);
+    if(column && column->kind == DATA_SEQ_NOTE){
+        cur->lane = column->lane;
+        s->frame.at = ui_nav_cursor_note(ui_layer, s);
+    }
+    cur->id = s->frame.at.id;
+    cur->tick = cur->id ? s->frame.at.start : ui_nav_cursor_row_tick(s);
+    return true;
+}
+
+static void ui_nav_cell_add(UI_NAV_TRACKER_CELL *cell, const DataSeqEvent *ev){
+    if(cell->first.id)
+        cell->more = true;
+    else
+        cell->first = *ev;
+}
+
+bool ui_nav_tracker_cells(UI_LAYER *ui_layer, const UI_NAV_TRACKER *tracker,
+                          const size_t *shown, size_t shown_count, UI_NAV_TRACKER_CELL *cells){
+    if(!tracker || (shown_count > 0 && (!shown || !cells)))
+        return false;
+    for(size_t i = 0; i < shown_count; i++)
+        if(shown[i] >= tracker->column_count)
+            return false;
+    const UI_NAV_NOTE_WINDOW *w = &tracker->notes.window;
+    const UI_NAV_NOTE_FRAME *f = &tracker->notes.frame;
+    ContextId clip = tracker->notes.clip;
+    uint32_t end = ui_nav_note_window_end(w);
+    for(size_t i = 0; i < f->rows * shown_count; i++)
+        cells[i] = (UI_NAV_TRACKER_CELL){0};
+
+    UI_NAV_TRACKER_CELL *lane_cells[DATA_SEQ_LANES] = {0}; // each shown lane's first row
+    UI_NAV_EVENT_ITER it;
+    for(size_t i = 0; i < shown_count; i++){
+        UI_NAV_COLUMN column = tracker->columns[shown[i]];
+        if(column.kind == DATA_SEQ_NOTE){
+            lane_cells[column.lane] = &cells[i];
+            continue;
+        }
+        ui_nav_event_iter_init(&it, ui_layer, clip, w->first, end,
+                               DATA_SEQ_KIND_BIT(column.kind), column.number);
+        uint32_t row;
+        for(const DataSeqEvent *ev; (ev = ui_nav_event_iter_next(&it));)
+            if(ui_nav_note_window_row(w, ev->start, &row, NULL) && row < f->rows)
+                ui_nav_cell_add(&cells[row * shown_count + i], ev);
+    }
+
+    UI_NAV_LANES lanes = {0};
+    ui_nav_notes_walk(&it, ui_layer, clip, 0, end);
+    for(const DataSeqEvent *ev; (ev = ui_nav_event_iter_next(&it));){
+        UI_NAV_TRACKER_CELL *cell = lane_cells[ui_nav_lane_take(&lanes, ev)];
+        if(!cell)
+            continue;
+        // a note starting above the window sounds on from its first row
+        uint32_t row = 0;
+        if(ui_nav_note_window_row(w, ev->start, &row, NULL)){
+            if(row < f->rows)
+                ui_nav_cell_add(&cell[row * shown_count], ev);
+            row++;
+        }
+        for(; row < f->rows && w->first + (uint64_t)row * f->step < ui_nav_note_end(ev); row++)
+            cell[row * shown_count].sounds = true;
+    }
+    return true;
 }
 
 bool ui_nav_tracker_octave(UI_NAV_TRACKER *tracker, int by){
@@ -1472,14 +1696,20 @@ bool ui_nav_tracker_octave(UI_NAV_TRACKER *tracker, int by){
     return true;
 }
 
+// after an entry the cursor goes a row down, or a jump
+static void ui_nav_tracker_entered(UI_NAV_TRACKER *tracker){
+    UI_NAV_NOTE_SESSION *s = &tracker->notes;
+    if(!s->follow)
+        ui_nav_note_session_move(s, tracker->enter_jumps ? 0 : 1, tracker->enter_jumps ? 1 : 0);
+}
+
 DataActionResult ui_nav_tracker_enter(UI_LAYER *ui_layer, UI_NAV_TRACKER *tracker,
                                       uint16_t pitch){
-    if(!tracker || pitch > UI_NAV_PITCH_MAX)
+    const UI_NAV_COLUMN *column = ui_nav_tracker_cursor_column(tracker);
+    if(!column || column->kind != DATA_SEQ_NOTE || pitch > UI_NAV_PITCH_MAX)
         return DATA_ACTION_ERR_INVALID;
     UI_NAV_NOTE_SESSION *s = &tracker->notes;
     DataSeqEvent *at = &s->frame.at;
-    uint32_t step = ui_nav_frame_step(&s->frame);
-    uint32_t row_tick = s->cursor.tick - s->cursor.tick % step;
     DataActionResult result;
     if(at->id){
         UI_NAV_NOTE_SHIFT shift = {.pitch = (int32_t)pitch - at->number};
@@ -1491,24 +1721,32 @@ DataActionResult ui_nav_tracker_enter(UI_LAYER *ui_layer, UI_NAV_TRACKER *tracke
             s->length = ui_nav_note_length(at);
         }
     } else {
-        DataSeqEvent note = {.start = row_tick,
+        DataSeqEvent note = {.start = ui_nav_cursor_row_tick(s),
                              .length = s->length,
                              .kind = DATA_SEQ_NOTE,
                              .number = pitch,
                              .value = s->velocity,
-                             .lane = s->cursor.lane};
+                             .lane = column->lane};
         result = ui_nav_note_lane_insert(ui_layer, s->clip, &note);
         if(result == DATA_ACTION_OK){
             *at = note;
             s->cursor.id = note.id;
         }
     }
-    if(result == DATA_ACTION_OK && !s->follow){
-        if(tracker->enter_jumps)
-            ui_nav_note_session_move(s, 0, 1);
-        else
-            ui_nav_note_session_go(s, (int64_t)row_tick + step);
-    }
+    if(result == DATA_ACTION_OK)
+        ui_nav_tracker_entered(tracker);
+    return result;
+}
+
+DataActionResult ui_nav_tracker_enter_value(UI_LAYER *ui_layer, UI_NAV_TRACKER *tracker,
+                                            float value){
+    const UI_NAV_COLUMN *column = ui_nav_tracker_cursor_column(tracker);
+    if(!column)
+        return DATA_ACTION_ERR_INVALID;
+    DataActionResult result = ui_nav_note_session_point_set(ui_layer, &tracker->notes,
+                                                            column->kind, column->number, &value);
+    if(result == DATA_ACTION_OK)
+        ui_nav_tracker_entered(tracker);
     return result;
 }
 
@@ -1528,7 +1766,11 @@ DataActionResult ui_nav_tracker_delete(UI_LAYER *ui_layer, UI_NAV_TRACKER *track
     if(!tracker)
         return DATA_ACTION_ERR_INVALID;
     UI_NAV_NOTE_SESSION *s = &tracker->notes;
-    DataActionResult result = ui_nav_note_session_delete(ui_layer, s);
+    const UI_NAV_COLUMN *column = ui_nav_tracker_cursor_column(tracker);
+    DataActionResult result =
+        column && column->kind != DATA_SEQ_NOTE
+            ? ui_nav_note_session_point_set(ui_layer, s, column->kind, column->number, NULL)
+            : ui_nav_note_session_delete(ui_layer, s);
     if(result == DATA_ACTION_OK && tracker->delete_jumps && !s->follow)
         ui_nav_note_session_move(s, 0, back ? -1 : 1);
     return result;

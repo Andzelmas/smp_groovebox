@@ -46,6 +46,20 @@
 // when that is not 0
 #define SONG_NOTE_FIELDS 5
 #define SONG_NOTE_FIELDS_MIN 4
+// a clip's controller points by kind, each [start, value], a CC's
+// [start, number, value]. A kind without points has no key
+#define SONG_POINT_FIELDS 3
+static const struct {
+    const char *key;
+    uint16_t kind;
+} song_point_kinds[] = {
+    {"cc", SEQ_EVENT_CC},
+    {"pitch_bend", SEQ_EVENT_PITCH_BEND},
+    {"pressure", SEQ_EVENT_PRESSURE},
+    {"program", SEQ_EVENT_PROGRAM},
+};
+#define SONG_POINT_KINDS                                                       \
+    (sizeof(song_point_kinds) / sizeof(song_point_kinds[0]))
 
 // a states folder a running plugin may hold paths into: the one loaded from or
 // one a save made, a failed save's too
@@ -633,18 +647,42 @@ static JSON_VAL *song_notes_write(JSON_DOC *doc, SEQUENCER *seq, int clip) {
     SEQ_EVENTS_ITER it;
     // no start is UINT32_MAX
     seq_events_iter_init(seq, clip, 0, UINT32_MAX,
-                         SEQ_KIND_BIT(SEQ_EVENT_NOTE), &it);
+                         SEQ_KIND_BIT(SEQ_EVENT_NOTE), SEQ_NUMBER_ANY, &it);
     for (const SEQ_EVENT *ev; (ev = seq_events_iter_next(&it));) {
         JSON_VAL *note = json_new_array(doc);
         json_arr_push(note, json_new_int(doc, ev->start));
         json_arr_push(note, json_new_int(doc, ev->length));
         json_arr_push(note, json_new_int(doc, ev->number));
-        json_arr_push(note, json_new_int(doc, ev->value));
+        json_arr_push(note, json_new_int(doc, (int64_t)ev->value));
         if (ev->lane != 0)
             json_arr_push(note, json_new_int(doc, ev->lane));
         json_arr_push(notes, note);
     }
     return notes;
+}
+
+// a clip's controller points into its entry, by kind and in order
+static void song_points_write(JSON_DOC *doc, SEQUENCER *seq, int clip,
+                              JSON_VAL *entry) {
+    for (size_t k = 0; k < SONG_POINT_KINDS; k++) {
+        uint16_t kind = song_point_kinds[k].kind;
+        SEQ_EVENTS_ITER it;
+        seq_events_iter_init(seq, clip, 0, UINT32_MAX, SEQ_KIND_BIT(kind),
+                             SEQ_NUMBER_ANY, &it);
+        const SEQ_EVENT *ev = seq_events_iter_next(&it);
+        if (!ev)
+            continue;
+        JSON_VAL *points = json_new_array(doc);
+        for (; ev; ev = seq_events_iter_next(&it)) {
+            JSON_VAL *point = json_new_array(doc);
+            json_arr_push(point, json_new_int(doc, ev->start));
+            if (kind == SEQ_EVENT_CC)
+                json_arr_push(point, json_new_int(doc, ev->number));
+            json_arr_push(point, json_new_int(doc, (int64_t)ev->value));
+            json_arr_push(points, point);
+        }
+        json_obj_set(entry, song_point_kinds[k].key, points);
+    }
 }
 
 // the tracks in their order, each with its clips
@@ -675,6 +713,7 @@ static JSON_VAL *song_tracks_write(const SONG *song, JSON_DOC *doc) {
             json_obj_set(clip_entry, "params",
                          song_params_write(doc, seq_clip_params(seq, clip)));
             json_obj_set(clip_entry, "notes", song_notes_write(doc, seq, clip));
+            song_points_write(doc, seq, clip, clip_entry);
             json_arr_push(clips, clip_entry);
         }
         json_obj_set(entry, "clips", clips);
@@ -884,7 +923,7 @@ static void song_clear(const SONG *song) {
             if (graph_disconnect_keys(m->graph, port.key, peer.key) != 0)
                 c++;
     }
-    // the dropped edges' note-offs go out before the links do
+    // what the dropped edges left on ends before the links go
     if (graph_plan_update(m->graph) != 0)
         log_append_logfile("song: no graph plan without the edges, notes "
                            "may hang\n");
@@ -1109,6 +1148,18 @@ static uint32_t song_num_read(const JSON_VAL *entry, const char *file) {
     return (uint32_t)num;
 }
 
+// an array of min to max whole numbers, the i-th in lo[i] to hi[i], into out.
+// false when v is not one
+static bool song_fields_read(const JSON_VAL *v, size_t min, size_t max,
+                             const int64_t *lo, const int64_t *hi,
+                             int64_t *out) {
+    size_t fields = json_type(v) == JSON_ARRAY ? json_count(v) : 0;
+    bool ok = fields >= min && fields <= max;
+    for (size_t f = 0; ok && f < fields; f++)
+        ok = json_as_int(json_at(v, f), lo[f], hi[f], &out[f]);
+    return ok;
+}
+
 // a clip's notes, a malformed one skipped (logged). They keep their ticks,
 // past the clip's end too
 static void song_notes_load(SEQUENCER *seq, int clip, const JSON_VAL *notes,
@@ -1130,11 +1181,8 @@ static void song_notes_load(SEQUENCER *seq, int clip, const JSON_VAL *notes,
     for (size_t i = 0; i < count; i++) {
         const JSON_VAL *note = json_at(notes, i);
         int64_t v[SONG_NOTE_FIELDS] = {0};
-        size_t fields = json_type(note) == JSON_ARRAY ? json_count(note) : 0;
-        bool ok = fields >= SONG_NOTE_FIELDS_MIN && fields <= SONG_NOTE_FIELDS;
-        for (size_t f = 0; ok && f < fields; f++)
-            ok = json_as_int(json_at(note, f), lo[f], hi[f], &v[f]);
-        if (!ok) {
+        if (!song_fields_read(note, SONG_NOTE_FIELDS_MIN, SONG_NOTE_FIELDS, lo,
+                              hi, v)) {
             log_append_logfile("song: %s:%u: %s has a note that is not [start, "
                                "length, pitch, velocity(, lane)], skipped\n",
                                file, json_line(note), where);
@@ -1146,13 +1194,60 @@ static void song_notes_load(SEQUENCER *seq, int clip, const JSON_VAL *notes,
                       .length = (uint32_t)v[1],
                       .kind = SEQ_EVENT_NOTE,
                       .number = (uint16_t)v[2],
-                      .value = (int32_t)v[3],
+                      .value = (float)v[3],
                       .lane = (uint16_t)v[4]},
         };
     }
     if (seq_events_edit(seq, clip, edits, n, false) != SEQ_EVENTS_OK)
         log_append_logfile("song: %s: the notes of %s could not be loaded\n",
                            file, where);
+    free(edits);
+}
+
+// a clip's points of the k-th kind, as song_notes_load
+static void song_points_load(SEQUENCER *seq, int clip, size_t k,
+                             const JSON_VAL *entry, const char *file,
+                             const char *where) {
+    const char *key = song_point_kinds[k].key;
+    uint16_t kind = song_point_kinds[k].kind;
+    const JSON_VAL *points = song_member(entry, key, JSON_ARRAY, file);
+    size_t count = json_count(points);
+    if (count == 0)
+        return;
+    SEQ_EDIT *edits = malloc(count * sizeof(SEQ_EDIT));
+    if (!edits) {
+        log_append_logfile("song: %s: out of memory, %s has no \"%s\"\n",
+                           file, where, key);
+        return;
+    }
+    bool cc = kind == SEQ_EVENT_CC;
+    // the sequencer clamps the values, an unknown CC number refuses them all
+    const int64_t lo[SONG_POINT_FIELDS] = {0, cc ? 0 : INT16_MIN, INT16_MIN};
+    const int64_t hi[SONG_POINT_FIELDS] = {
+        UINT32_MAX, cc ? SEQ_CCS - 1 : INT16_MAX, INT16_MAX};
+    size_t fields = cc ? SONG_POINT_FIELDS : SONG_POINT_FIELDS - 1;
+    size_t n = 0;
+    for (size_t i = 0; i < count; i++) {
+        const JSON_VAL *point = json_at(points, i);
+        int64_t v[SONG_POINT_FIELDS] = {0};
+        if (!song_fields_read(point, fields, fields, lo, hi, v)) {
+            log_append_logfile("song: %s:%u: %s has a \"%s\" that is not "
+                               "[start, %svalue], skipped\n",
+                               file, json_line(point), where, key,
+                               cc ? "number, " : "");
+            continue;
+        }
+        edits[n++] = (SEQ_EDIT){
+            .op = SEQ_EDIT_INSERT,
+            .event = {.start = (uint32_t)v[0],
+                      .kind = kind,
+                      .number = cc ? (uint16_t)v[1] : 0,
+                      .value = (float)v[fields - 1]},
+        };
+    }
+    if (seq_events_edit(seq, clip, edits, n, false) != SEQ_EVENTS_OK)
+        log_append_logfile("song: %s: the \"%s\" of %s could not be loaded\n",
+                           file, key, where);
     free(edits);
 }
 
@@ -1205,6 +1300,8 @@ static void song_clip_load(SEQUENCER *seq, int track, const JSON_VAL *entry,
                      where);
     song_notes_load(seq, clip, song_member(entry, "notes", JSON_ARRAY, file),
                     file, where);
+    for (size_t k = 0; k < SONG_POINT_KINDS; k++)
+        song_points_load(seq, clip, k, entry, file, where);
 }
 
 // one track of the file with its clips. Its uid, 0 (logged) when it did not

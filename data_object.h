@@ -91,15 +91,16 @@ struct DataOps {
 
     // DATA_CAP_SEQ_EVENTS
     // write up to cap of the events overlapping [from, to) whose kind is in
-    // kinds (a mask of DATA_SEQ_KIND_BIT), in order - a length 0 counts as 1
-    // tick. Return how many match, however many were written. out may be
-    // NULL for cap 0
+    // kinds (a mask of DATA_SEQ_KIND_BIT) and whose number is number (or
+    // DATA_SEQ_NUMBER_ANY), in order - a length 0 counts as 1 tick. Return
+    // how many match, however many were written. out may be NULL for cap 0
     size_t (*seq_query)(void *user_data, uint32_t from, uint32_t to,
-                        uint32_t kinds, DataSeqEvent *out, size_t cap);
+                        uint32_t kinds, uint32_t number, DataSeqEvent *out,
+                        size_t cap);
     // apply the edits in order, all or none; OK writes each INSERT's
     // event.id. ERR_STALE: an id the object does not have (or this batch
-    // removed). ERR_INVALID: a kind or op not accepted. ERR_DATA: out of
-    // memory
+    // removed). ERR_INVALID: a kind, CC number or op not accepted. ERR_DATA:
+    // out of memory
     DataActionResult (*seq_edit)(void *user_data, DataSeqEdit *edits,
                                  size_t count);
 
@@ -224,10 +225,12 @@ static inline uint32_t data_latency(const DataObject *obj) {
 }
 static inline size_t data_seq_query(const DataObject *obj, uint32_t from,
                                     uint32_t to, uint32_t kinds,
-                                    DataSeqEvent *out, size_t cap) {
+                                    uint32_t number, DataSeqEvent *out,
+                                    size_t cap) {
     if (!data_obj_has(obj, DATA_CAP_SEQ_EVENTS) || !obj->ops->seq_query)
         return 0;
-    return obj->ops->seq_query(obj->user_data, from, to, kinds, out, cap);
+    return obj->ops->seq_query(obj->user_data, from, to, kinds, number, out,
+                               cap);
 }
 
 static inline DataActionResult data_seq_edit(const DataObject *obj,

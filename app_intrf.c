@@ -673,14 +673,14 @@ uint32_t nav_cx_latency(APP_INTRF* app_intrf, ContextId context){
 }
 
 size_t nav_cx_seq_query(APP_INTRF *app_intrf, ContextId context, uint32_t from,
-                        uint32_t to, uint32_t kinds, DataSeqEvent *out,
-                        size_t cap) {
+                        uint32_t to, uint32_t kinds, uint32_t number,
+                        DataSeqEvent *out, size_t cap) {
     if (!app_intrf || context == CONTEXT_ID_NULL)
         return 0;
     CX *cx = ht_get(app_intrf->cx_hashtable, context);
     if (!cx)
         return 0;
-    return data_seq_query(&cx->data, from, to, kinds, out, cap);
+    return data_seq_query(&cx->data, from, to, kinds, number, out, cap);
 }
 
 // what one call from a UI changes is one undo step, named by what (the

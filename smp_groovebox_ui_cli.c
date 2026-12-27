@@ -31,14 +31,14 @@
 
 // the grid's size limits, whatever the terminal's
 #define NOTES_ROWS_MAX 256
-#define NOTES_LANES_MAX 32
-// the most notes one grid frame draws
-#define NOTES_DRAWN_MAX 4096
+#define NOTES_COLUMNS_MAX 32
 
-// the notes grid of one clip: rows of steps, columns of lanes
+// the notes grid of one clip: rows of steps, columns of lanes and controllers
 typedef struct _notes_view{
     bool active;
     UI_NAV_TRACKER tracker;
+    size_t shown[NOTES_COLUMNS_MAX]; // the tracker's columns the frame draws
+    size_t shown_count;
 } NOTES_VIEW;
 
 // the main view, a grid, then the action view, a list or the marks
@@ -647,11 +647,23 @@ static ViewNext helper_list_session_frame(UI_LAYER *ui_layer, UI_NAV_LIST_SESSIO
 #define NOTES_LABEL_W 9
 // a lane's cell and the space after it: "C#4  100 +240*  "
 #define NOTES_CELL_W 16
+// a controller's: "-8192*   "
+#define NOTES_CTL_W 9
 // semitones up from the octave's C, one key each
 static const char notes_piano[] = "q2w3er5t6y7ui9o0p";
 
-static UI_NAV_NOTE_LANE notes_drawn[NOTES_DRAWN_MAX];
-static UI_NAV_TRACKER_CELL notes_cells[NOTES_ROWS_MAX * NOTES_LANES_MAX];
+static UI_NAV_TRACKER_CELL notes_cells[NOTES_ROWS_MAX * NOTES_COLUMNS_MAX];
+
+static const struct {
+    const char *name;
+    const char *values;
+} notes_kinds[] = {
+    [DATA_SEQ_NOTE] = {"note", NULL},
+    [DATA_SEQ_CC] = {"CC", "0 to 127"},
+    [DATA_SEQ_PITCH_BEND] = {"bend", "-8192 to 8191, 0 is the centre"},
+    [DATA_SEQ_PRESSURE] = {"pressure", "0 to 127"},
+    [DATA_SEQ_PROGRAM] = {"program", "0 to 127"},
+};
 
 static void helper_term_size(unsigned *rows, unsigned *cols) {
     struct winsize ws;
@@ -702,10 +714,16 @@ static void helper_notes_position(const UI_NAV_NOTE_FRAME *f, uint32_t tick, cha
     snprintf(out, cap, "%u.%u.%u", at.bar, at.beat, at.step);
 }
 
-// open the grid on clip as it was left there. false when clip has no playhead
+// open the grid on clip as it was left there, at first with lane 1 and what the
+// clip uses. false when clip has no playhead
 static bool helper_notes_open(UI_LAYER *ui_layer, UI_STATE *state, NOTES_VIEW *view,
                               ContextId clip) {
-    view->active = ui_nav_tracker_open(ui_layer, state, UI_PURPOSE_NOTES, &view->tracker, clip);
+    UI_NAV_TRACKER *tr = &view->tracker;
+    view->active = ui_nav_tracker_open(ui_layer, state, UI_PURPOSE_NOTES, tr, clip);
+    if (view->active && tr->column_count == 0) {
+        ui_nav_tracker_column_open(tr, (UI_NAV_COLUMN){.kind = DATA_SEQ_NOTE}, 0);
+        ui_nav_tracker_columns_open_used(ui_layer, tr, DATA_SEQ_KINDS_ALL);
+    }
     return view->active;
 }
 
@@ -714,29 +732,157 @@ static void helper_notes_close(UI_LAYER *ui_layer, UI_STATE *state, NOTES_VIEW *
     ui_nav_tracker_close(ui_layer, state, UI_PURPOSE_NOTES, &view->tracker);
 }
 
-// as many rows and lanes as the terminal fits. false when the clip is gone
+static void helper_notes_column_name(const UI_NAV_COLUMN *column, char *out, size_t cap) {
+    if (column->kind == DATA_SEQ_NOTE)
+        snprintf(out, cap, "lane %u", column->lane + 1u);
+    else if (column->kind == DATA_SEQ_CC)
+        snprintf(out, cap, "CC %u", (unsigned)column->number);
+    else
+        snprintf(out, cap, "%s", notes_kinds[column->kind].name);
+}
+
+// prompt for a column and open it right of the cursor
+static void helper_notes_column_open(UI_NAV_TRACKER *tr, char *msg, size_t cap) {
+    const DataArgSpec spec = {.label = "note, CC number (0-119), bend, pressure or program"};
+    char line[32];
+    if (!helper_prompt_line(&spec, "Column", line, sizeof(line), msg, cap))
+        return;
+    if (line[0] == '\0') {
+        snprintf(msg, cap, "Column: cancelled.");
+        return;
+    }
+    UI_NAV_COLUMN column = {.kind = DATA_SEQ_CC};
+    unsigned number;
+    char rest;
+    if (sscanf(line, "%u %c", &number, &rest) == 1) {
+        column.number = number < DATA_SEQ_CCS ? (uint16_t)number : DATA_SEQ_CCS;
+    } else {
+        size_t kinds = sizeof(notes_kinds) / sizeof(notes_kinds[0]);
+        for (column.kind = 0; column.kind < kinds; column.kind++)
+            if (column.kind != DATA_SEQ_CC && strcmp(line, notes_kinds[column.kind].name) == 0)
+                break;
+    }
+    // the lowest lane not open
+    while (column.kind == DATA_SEQ_NOTE && ui_nav_tracker_column_find(tr, column) != SIZE_MAX)
+        column.lane++;
+    if (column.kind == DATA_SEQ_NOTE && column.lane == DATA_SEQ_LANES)
+        snprintf(msg, cap, "Column: every lane is open.");
+    else if (!ui_nav_tracker_column_open(tr, column, tr->cursor_column + 1))
+        snprintf(msg, cap, "Column: not one a clip holds.");
+}
+
+// close the cursor's column, a lane only when it is empty
+static void helper_notes_column_close(UI_LAYER *ui_layer, UI_NAV_TRACKER *tr, char *msg,
+                                      size_t cap) {
+    const UI_NAV_COLUMN *column = ui_nav_tracker_cursor_column(tr);
+    if (!column)
+        return;
+    char name[16];
+    helper_notes_column_name(column, name, sizeof(name));
+    if (column->kind == DATA_SEQ_NOTE &&
+        ui_nav_column_events(ui_layer, tr->notes.clip, *column) > 0)
+        snprintf(msg, cap, "Column: %s has notes, not closed.", name);
+    else if (!ui_nav_tracker_column_close(tr, tr->cursor_column))
+        snprintf(msg, cap, "Column: %s is the only one, not closed.", name);
+}
+
+// prompt for a value in the cursor's row of a controller
+static void helper_notes_value(UI_LAYER *ui_layer, UI_NAV_TRACKER *tr, char *msg, size_t cap) {
+    const UI_NAV_COLUMN *column = ui_nav_tracker_cursor_column(tr);
+    if (!column || column->kind == DATA_SEQ_NOTE) {
+        snprintf(msg, cap, "Value: only in a controller's column, c opens one.");
+        return;
+    }
+    char label[64];
+    char name[16];
+    helper_notes_column_name(column, name, sizeof(name));
+    snprintf(label, sizeof(label), "%s, %s", name, notes_kinds[column->kind].values);
+    const DataArgSpec spec = {.label = label};
+    double value;
+    if (!helper_prompt_number(&spec, "Value", true, &value, msg, cap))
+        return;
+    DataActionResult result = ui_nav_tracker_enter_value(ui_layer, tr, (float)value);
+    if (result != DATA_ACTION_OK)
+        helper_action_result_msg(result, "Value", msg, cap);
+}
+
+static bool helper_notes_is_lane(void *user, size_t idx) {
+    const UI_NAV_TRACKER *tr = user;
+    return tr->columns[idx].kind == DATA_SEQ_NOTE;
+}
+
+static bool helper_notes_is_ctl(void *user, size_t idx) {
+    return !helper_notes_is_lane(user, idx);
+}
+
+// mark in drawn up to cap of the columns shown lets through, around the cursor
+// or the last one before it
+static void helper_notes_columns_pick(UI_NAV_TRACKER *tr, bool (*shown)(void *, size_t),
+                                      size_t cap, bool *drawn) {
+    UI_WINDOWING_SOURCE source = {.count = tr->column_count, .shown = shown, .user = tr};
+    size_t cursor = tr->cursor_column;
+    if (!ui_windowing_is_shown(&source, cursor))
+        cursor = ui_windowing_last_shown_before(&source, cursor);
+    size_t items[NOTES_COLUMNS_MAX];
+    UI_WINDOWING_SLICE slice = {.items = items, .capacity = cap};
+    ui_windowing_fill_around_cursor(&source, cursor, &slice);
+    for (size_t i = 0; i < slice.count; i++)
+        drawn[items[i]] = true;
+}
+
+// how many cells fit in width, at least one
+static size_t helper_notes_fit(unsigned width, unsigned cell, size_t max) {
+    size_t fit = width / cell;
+    return fit < 1 ? 1 : fit > max ? max : fit;
+}
+
+// choose the columns drawn in width: every controller that leaves room for a
+// lane, the rest is for lanes
+static void helper_notes_columns_choose(NOTES_VIEW *view, unsigned width) {
+    UI_NAV_TRACKER *tr = &view->tracker;
+    size_t ctls = 0;
+    for (size_t i = 0; i < tr->column_count; i++)
+        ctls += helper_notes_is_ctl(tr, i);
+    unsigned lane_w = ctls < tr->column_count ? NOTES_CELL_W : 0;
+    size_t fit = helper_notes_fit(width > lane_w ? width - lane_w : 0, NOTES_CTL_W,
+                                  NOTES_COLUMNS_MAX - 1);
+    if (ctls > fit)
+        ctls = fit;
+    unsigned ctls_w = (unsigned)ctls * NOTES_CTL_W;
+    size_t lanes = helper_notes_fit(width > ctls_w ? width - ctls_w : 0, NOTES_CELL_W,
+                                    NOTES_COLUMNS_MAX - ctls);
+
+    bool drawn[UI_NAV_COLUMNS_MAX] = {0};
+    helper_notes_columns_pick(tr, helper_notes_is_ctl, ctls, drawn);
+    helper_notes_columns_pick(tr, helper_notes_is_lane, lanes, drawn);
+    view->shown_count = 0;
+    for (size_t i = 0; i < tr->column_count; i++)
+        if (drawn[i])
+            view->shown[view->shown_count++] = i;
+}
+
+// as many rows and columns as the terminal fits. false when the clip is gone
 static bool helper_notes_layout(UI_LAYER *ui_layer, NOTES_VIEW *view) {
     unsigned term_rows, term_cols;
     helper_term_size(&term_rows, &term_cols);
     uint32_t rows = term_rows >= NOTES_OVERHEAD + 4 ? term_rows - NOTES_OVERHEAD : 4;
     if (rows > NOTES_ROWS_MAX)
         rows = NOTES_ROWS_MAX;
-    uint32_t lanes = term_cols >= NOTES_LABEL_W + 2 * NOTES_CELL_W
-                         ? (term_cols - NOTES_LABEL_W) / NOTES_CELL_W
-                         : 1;
-    if (lanes > NOTES_LANES_MAX)
-        lanes = NOTES_LANES_MAX;
-    return ui_nav_tracker_layout(ui_layer, &view->tracker, rows, lanes, notes_cells,
-                                 notes_drawn, NOTES_DRAWN_MAX);
+    UI_NAV_TRACKER *tr = &view->tracker;
+    ui_nav_tracker_columns_open_used(ui_layer, tr, DATA_SEQ_KIND_BIT(DATA_SEQ_NOTE));
+    if (!ui_nav_tracker_layout(ui_layer, tr, rows))
+        return false;
+    helper_notes_columns_choose(view, term_cols > NOTES_LABEL_W ? term_cols - NOTES_LABEL_W : 0);
+    return ui_nav_tracker_cells(ui_layer, tr, view->shown, view->shown_count, notes_cells);
 }
 
 static void helper_notes_cell_text(const UI_NAV_TRACKER_CELL *cell, const UI_NAV_NOTE_WINDOW *w,
                                    char *out, size_t cap) {
-    if (!cell->note) {
+    const DataSeqEvent *ev = &cell->first;
+    if (!ev->id) {
         snprintf(out, cap, "  %c", cell->sounds ? '|' : '.');
         return;
     }
-    const DataSeqEvent *ev = &cell->note->note;
     char name[8];
     helper_note_name(ev->number, name, sizeof(name));
     uint32_t offset = 0;
@@ -746,6 +892,13 @@ static void helper_notes_cell_text(const UI_NAV_TRACKER_CELL *cell, const UI_NAV
         len += snprintf(out + len, cap - (size_t)len, " +%u", offset);
     if (cell->more && len >= 0 && (size_t)len < cap)
         snprintf(out + len, cap - (size_t)len, "*");
+}
+
+static void helper_notes_ctl_cell_text(const UI_NAV_TRACKER_CELL *cell, char *out, size_t cap) {
+    if (cell->first.id)
+        snprintf(out, cap, "%5d%s", (int)cell->first.value, cell->more ? "*" : "");
+    else
+        snprintf(out, cap, "    .");
 }
 
 // "bar.beat" on a beat's first row, ".step" on the others
@@ -800,13 +953,16 @@ static void helper_notes_render(UI_LAYER *ui_layer, const NOTES_VIEW *view, cons
                             tr->enter_jumps && tr->delete_jumps ? " and " : "",
                             tr->delete_jumps ? "deletes" : "");
     helper_frame_printf("\n%*s", NOTES_LABEL_W, "");
-    for (uint32_t c = 0; c < tr->lanes; c++) {
-        char head[16];
-        snprintf(head, sizeof(head), "lane %u", tr->first_lane + c + 1);
-        helper_frame_printf("%-*s", NOTES_CELL_W, head);
+    char name[16];
+    for (size_t c = 0; c < view->shown_count; c++) {
+        const UI_NAV_COLUMN *column = &tr->columns[view->shown[c]];
+        helper_notes_column_name(column, name, sizeof(name));
+        helper_frame_printf("%-*s", column->kind == DATA_SEQ_NOTE ? NOTES_CELL_W : NOTES_CTL_W,
+                            name);
     }
     helper_frame_printf("\n%s\n", w->first > 0 ? "    ..." : "");
 
+    UI_NAV_TRACKER_CELL under = {0};
     for (uint32_t r = 0; r < f->rows; r++) {
         uint32_t tick = w->first + r * f->step;
         char label[16];
@@ -814,28 +970,39 @@ static void helper_notes_render(UI_LAYER *ui_layer, const NOTES_VIEW *view, cons
         bool bar_row = tick % f->bar == 0;
         helper_frame_printf("%c%s%s%s ", f->play_row == tick / f->step ? '>' : ' ',
                             bar_row ? "\e[1m" : "", label, bar_row ? "\e[22m" : "");
-        for (uint32_t c = 0; c < tr->lanes; c++) {
+        for (size_t c = 0; c < view->shown_count; c++) {
+            const UI_NAV_TRACKER_CELL *cell = &notes_cells[r * view->shown_count + c];
+            bool lane = tr->columns[view->shown[c]].kind == DATA_SEQ_NOTE;
+            bool cursor = r == f->cursor_row && view->shown[c] == tr->cursor_column;
             char text[32];
-            helper_notes_cell_text(&notes_cells[r * tr->lanes + c], w, text, sizeof(text));
-            bool cursor = r == f->cursor_row && tr->first_lane + c == s->cursor.lane;
-            helper_frame_printf("%s%-*s%s ", cursor ? "\e[7m" : "", NOTES_CELL_W - 1, text,
+            if (lane)
+                helper_notes_cell_text(cell, w, text, sizeof(text));
+            else
+                helper_notes_ctl_cell_text(cell, text, sizeof(text));
+            if (cursor)
+                under = *cell;
+            helper_frame_printf("%s%-*s%s ", cursor ? "\e[7m" : "",
+                                (lane ? NOTES_CELL_W : NOTES_CTL_W) - 1, text,
                                 cursor ? "\e[27m" : "");
         }
         helper_frame_printf("\n");
     }
     bool to_end = w->first + (f->rows - 1) * f->step == f->last_row;
     helper_frame_printf("%s\n", to_end ? "    -- end --" : "    ...");
-    if (tr->count > NOTES_DRAWN_MAX)
-        helper_frame_printf("(the first %d of %zu notes drawn)\n", NOTES_DRAWN_MAX, tr->count);
 
     char at[32];
     helper_notes_position(f, w->first + f->cursor_row * f->step, at, sizeof(at));
-    helper_frame_printf("\nCursor %s, lane %u: ", at, s->cursor.lane + 1);
-    if (!f->at.id) {
+    helper_notes_column_name(&tr->columns[tr->cursor_column], name, sizeof(name));
+    helper_frame_printf("\nCursor %s, %s: ", at, name);
+    if (!under.first.id) {
         helper_frame_printf("empty\n");
+    } else if (!f->at.id) {
+        helper_frame_printf("%d%s", (int)under.first.value, under.more ? ", more follow" : "");
+        if (under.first.start % f->step)
+            helper_frame_printf(", %u ticks after the row", under.first.start % f->step);
+        helper_frame_printf("\n");
     } else {
         const DataSeqEvent *ev = &f->at;
-        char name[8];
         helper_note_name(ev->number, name, sizeof(name));
         helper_notes_length_text(ev->length ? ev->length : 1, f->step, length,
                                  sizeof(length));
@@ -847,8 +1014,8 @@ static void helper_notes_render(UI_LAYER *ui_layer, const NOTES_VIEW *view, cons
     helper_frame_printf(
         "\nq2w3er5t6y7u i9o0p note  hjkl move  J/K jump  g/G first/last  </> octave\n"
         "[/] steps a beat  ;/' jump  -/+ velocity  ,/. length  x/BS delete  f follow\n"
-        "SPACE launch / stop  Tab actions  m mark  ` marks  ESC back\n"
-        "\" jump after notes  : jump after deletes (BS up)  z undo  Z redo\n");
+        "SPACE launch/stop  Tab actions  m mark  ` marks  ESC back  c/C add/close column\n"
+        "\" jump after notes  : jump after deletes (BS up)  z undo  Z redo  v value\n");
     helper_frame_printf("\nMessages:\n");
     if (msg[0])
         helper_frame_printf("%s\n", msg);
@@ -904,6 +1071,11 @@ static ViewNext helper_notes_key(UI_LAYER *ui_layer, UI_STATE *state, NOTES_VIEW
     UI_NAV_NOTE_SESSION *s = &tr->notes;
     const char *piano = input > 0 && input < 128 ? strchr(notes_piano, input) : NULL;
     if (piano) {
+        const UI_NAV_COLUMN *column = ui_nav_tracker_cursor_column(tr);
+        if (!column || column->kind != DATA_SEQ_NOTE) {
+            snprintf(msg, cap, "Note: only in a lane, h / l move to one.");
+            return VIEW_STAY;
+        }
         int pitch = (tr->octave + 1) * 12 + (int)(piano - notes_piano);
         if (pitch > 127) {
             snprintf(msg, cap, "Note: out of range, change the octave.");
@@ -928,7 +1100,7 @@ static ViewNext helper_notes_key(UI_LAYER *ui_layer, UI_STATE *state, NOTES_VIEW
         return VIEW_STAY;
     case 'h':
     case 'l':
-        ui_nav_tracker_lane(tr, input == 'h' ? -1 : 1);
+        ui_nav_tracker_column_go(tr, (int64_t)tr->cursor_column + (input == 'h' ? -1 : 1));
         break;
     case 'j':
     case 'k':
@@ -954,6 +1126,15 @@ static ViewNext helper_notes_key(UI_LAYER *ui_layer, UI_STATE *state, NOTES_VIEW
     case '\'':
         ui_nav_note_session_jump(s, input == ';' ? -1 : 1);
         break;
+    case 'c':
+        helper_notes_column_open(tr, msg, cap);
+        return VIEW_STAY;
+    case 'C':
+        helper_notes_column_close(ui_layer, tr, msg, cap);
+        return VIEW_STAY;
+    case 'v':
+        helper_notes_value(ui_layer, tr, msg, cap);
+        return VIEW_STAY;
     case '"':
         tr->enter_jumps = !tr->enter_jumps;
         break;

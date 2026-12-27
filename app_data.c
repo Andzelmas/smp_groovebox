@@ -1762,7 +1762,7 @@ static size_t cx_clip_action_list(void *user_data, void *root_user_data,
         out[n++] = (DataAction){
             .type = DATA_ACTION_CLEAR,
             .label = "Clear",
-            .tooltip = "Remove every note of this clip",
+            .tooltip = "Remove every note and controller of this clip",
             .enabled = true,
             .style = DATA_ACTION_STYLE_DANGEROUS,
         };
@@ -1918,7 +1918,15 @@ static DataActionResult cx_clip_action_do(void *user_data, void *root_user_data,
 // the contract's numbers are the sequencer's, so kinds, kind masks, ops and
 // play flags pass through as they are
 _Static_assert(DATA_SEQ_PPQ == SEQ_PPQ, "ticks per quarter");
-_Static_assert((int)DATA_SEQ_NOTE == (int)SEQ_EVENT_NOTE, "event kinds");
+_Static_assert((int)DATA_SEQ_NOTE == (int)SEQ_EVENT_NOTE &&
+                   (int)DATA_SEQ_CC == (int)SEQ_EVENT_CC &&
+                   (int)DATA_SEQ_PITCH_BEND == (int)SEQ_EVENT_PITCH_BEND &&
+                   (int)DATA_SEQ_PRESSURE == (int)SEQ_EVENT_PRESSURE &&
+                   (int)DATA_SEQ_PROGRAM == (int)SEQ_EVENT_PROGRAM,
+               "event kinds");
+_Static_assert(DATA_SEQ_NUMBER_ANY == SEQ_NUMBER_ANY &&
+                   DATA_SEQ_CCS == SEQ_CCS,
+               "event numbers");
 _Static_assert((int)DATA_SEQ_EDIT_INSERT == (int)SEQ_EDIT_INSERT &&
                    (int)DATA_SEQ_EDIT_REMOVE == (int)SEQ_EDIT_REMOVE &&
                    (int)DATA_SEQ_EDIT_SET == (int)SEQ_EDIT_SET,
@@ -1955,14 +1963,14 @@ static SEQ_EVENT seq_event_from_data(const DataSeqEvent *ev) {
     };
 }
 static size_t cx_clip_seq_query(void *user_data, uint32_t from, uint32_t to,
-                                uint32_t kinds, DataSeqEvent *out,
-                                size_t cap) {
+                                uint32_t kinds, uint32_t number,
+                                DataSeqEvent *out, size_t cap) {
     SEQUENCER *seq;
     int clip;
     if ((cap > 0 && !out) || !seq_clip_resolve(user_data, &seq, &clip))
         return 0;
     SEQ_EVENTS_ITER it;
-    seq_events_iter_init(seq, clip, from, to, kinds, &it);
+    seq_events_iter_init(seq, clip, from, to, kinds, number, &it);
     size_t total = 0;
     for (const SEQ_EVENT *ev; (ev = seq_events_iter_next(&it)); total++)
         if (total < cap)
@@ -3313,7 +3321,7 @@ static void app_log_seq_drops(void *arg, int track_id, uint32_t takes,
                               uint32_t echoed) {
     const char *name = seq_track_name(((APP_INFO *)arg)->seq, track_id);
     if (takes)
-        log_append_logfile("%s: %u recorded notes lost\n", name, takes);
+        log_append_logfile("%s: %u recorded events lost\n", name, takes);
     if (echoed)
         log_append_logfile("%s: %u echoed MIDI events dropped\n", name,
                            echoed);

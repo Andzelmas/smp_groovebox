@@ -43,7 +43,7 @@ typedef enum {
     DATA_ACTION_QUANTIZE,     // move the context's notes onto a grid
     DATA_ACTION_TRANSPOSE,    // move the context's notes' pitches
     DATA_ACTION_VELOCITY_SCALE, // scale the context's notes' velocities
-    DATA_ACTION_CLEAR,        // remove what the context holds (a clip's notes)
+    DATA_ACTION_CLEAR,        // remove what the context holds (a clip's events)
     DATA_ACTION_DUPLICATE,    // a copy of the context, out_new
     DATA_ACTION_RENAME,       // give the context another name, "" for its
                                // default one

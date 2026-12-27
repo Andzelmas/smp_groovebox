@@ -14,13 +14,19 @@
 // here is [main-thread]; a track node's process reads only what seq_update
 // hands it, the track's params and the transport.
 // A track plays one clip at a time from its anchor beat while the transport
-// rolls, as note on / off on the track's channel: looping, or once when the
-// clip's Loop is off - at its length the track stops itself. Loop turned off
-// while it plays: the pass under way is the last.
-// An armed track records what its MIDI in plays into the clip it plays, as
-// notes at the ticks where the player heard them: shifted back by the in's
-// latency since the audio interface and the out's until it. Monitor echoes
-// the in to the out on the track's Channel
+// rolls, on the track's channel: looping, or once when the clip's Loop is off -
+// at its length the track stops itself. Loop turned off while it plays: the
+// pass under way is the last.
+// Where playback enters a clip - a launch, a new pass, a locate, an unmute -
+// and where an edit changed them, its controllers' values at that tick go out
+// first. The sustain pedal, pitch bend and pressure rest before their first
+// point, and again once the clip stops; another controller has its first
+// point's value there and keeps its last one.
+// An armed track records what its MIDI in plays into the clip it plays, notes
+// and controllers at the ticks where the player heard them: shifted back by
+// the in's latency since the audio interface and the out's until it. A
+// recorded controller replaces its older points from each message on until a
+// beat after the last. Monitor echoes the in to the out on the track's Channel
 
 typedef struct _sequencer SEQUENCER;
 
@@ -43,7 +49,7 @@ typedef enum {
 } SeqMonitor;
 
 // the Rec_Mode param's values. REPLACE: the first clip length a recording
-// passes loses the notes it had there
+// passes loses the events it had there
 typedef enum {
     SEQ_REC_OVERDUB = 0,
     SEQ_REC_REPLACE,
@@ -54,14 +60,24 @@ typedef enum {
 #define SEQ_PPQ 1920
 #define SEQ_TICKS_WHOLE (4 * SEQ_PPQ)
 
+// all but NOTE are points of the channel's controllers
 typedef enum {
     SEQ_EVENT_NOTE = 0,
+    SEQ_EVENT_CC,
+    SEQ_EVENT_PITCH_BEND,
+    SEQ_EVENT_PRESSURE,
+    SEQ_EVENT_PROGRAM,
     SEQ_EVENT_KIND_COUNT
 } SeqEventKind;
 
 // a kind filter is a mask of these
 #define SEQ_KIND_BIT(kind) (1u << (kind))
 #define SEQ_KINDS_ALL ((1u << SEQ_EVENT_KIND_COUNT) - 1)
+// a number filter that lets every number through
+#define SEQ_NUMBER_ANY UINT32_MAX
+
+// a CC point's numbers are below it, the rest are channel mode messages
+#define SEQ_CCS 120
 
 // lanes an event can prefer
 #define SEQ_LANES 128
@@ -69,14 +85,17 @@ typedef enum {
 // one event of a clip, start and length in ticks. id: unique program-wide,
 // never reused, 0 = none. NOTE: number = pitch 0-127, value = velocity 1-127,
 // length = duration of at least 1. lane: the lane a view prefers to show it
-// in, below SEQ_LANES - kept, never played
+// in, below SEQ_LANES - kept, never played.
+// A point has length and lane 0. CC: number = the CC, value 0-127.
+// PITCH_BEND: value -8192 to 8191, 0 = centre. PRESSURE (the channel's) and
+// PROGRAM: value 0-127. These three have number 0. Every value is whole
 typedef struct {
     uint32_t id;
     uint32_t start;
     uint32_t length;
     uint16_t kind;
     uint16_t number;
-    int32_t value;
+    float value;
     uint16_t lane;
 } SEQ_EVENT;
 
@@ -103,7 +122,7 @@ typedef struct {
 
 typedef enum {
     SEQ_EVENTS_OK = 0,
-    // no clip, or a kind or op not accepted
+    // no clip, or a kind, CC number or op not accepted
     SEQ_EVENTS_ERR_INVALID = -1,
     // an id the clip does not have, or this call removed; an INSERT's id not
     // handed out yet, the clip's or another INSERT's
@@ -120,6 +139,7 @@ typedef struct {
     uint32_t from;
     uint32_t to;
     uint32_t kinds;
+    uint32_t number;
 } SEQ_EVENTS_ITER;
 
 // seq_clip_play_state's flags. PLAYING and QUEUED: it starts again at the
@@ -132,8 +152,8 @@ typedef struct {
 #define SEQ_CLIP_REC_QUEUED (1u << 4)
 #define SEQ_CLIP_REC_STOPPING (1u << 5)
 
-// what a track lost since the last seq_drops_take: recorded notes (or
-// Replace's erases) the queue to main had no room for, echoed messages the
+// what a track lost since the last seq_drops_take: recorded events (or a
+// recording's erases) the queue to main had no room for, echoed messages the
 // out had none for
 typedef void (*SEQ_DROPS_FN)(void *arg, int track_id, uint32_t takes,
                              uint32_t echoed);
@@ -146,9 +166,9 @@ typedef void (*SEQ_EDITED_FN)(void *arg, int clip_id,
 // a track's node goes on graph, owned by (track_tag, the track's uid), and
 // follows transport. NULL on failure
 SEQUENCER *seq_init(GRAPH *graph, TRANSPORT *transport, uint64_t track_tag);
-// before the process halts (quit): every track's sounding notes end at once,
-// past what its edges' delays hold; then the tracks send nothing more. Waits
-// until a cycle pushed them, at most a second
+// before the process halts (quit): every track's sounding notes end at once
+// and its controllers rest, past what its edges' delays hold; then the tracks
+// send nothing more. Waits until a cycle pushed them, at most a second
 void seq_halt(SEQUENCER *seq);
 // every track goes, with its clips and node
 void seq_clean(SEQUENCER *seq);
@@ -156,7 +176,7 @@ void seq_clean(SEQUENCER *seq);
 // was a track or a clip added or removed since the last call. Check-and-clear
 bool seq_changed(SEQUENCER *seq);
 
-// adds the notes the tracks recorded to their clips, compiles the clips whose
+// adds what the tracks recorded to their clips, compiles the clips whose
 // events or length changed and hands each track's process its clips as they
 // are now; frees what no process reads any more. Call regularly. -1 when an
 // allocation failed - what was handed over stays, the next call retries
@@ -267,26 +287,27 @@ uint32_t seq_clip_play_state(SEQUENCER *seq, int clip_id, uint32_t *out_tick);
 
 // A clip's events, sorted by start then id. After every edit a NOTE ends at
 // the start of the next NOTE of its pitch, and of two at one start only the
-// newer is kept.
-// it walks the events overlapping [from, to) whose kind is in kinds, in order
-// - a length 0 counts as 1 tick. Valid until the clip's next edit or removal.
-// Yields nothing for no clip or an empty range
+// newer is kept, as of two points of one controller.
+// it walks the events overlapping [from, to) whose kind is in kinds and number
+// is number (or any), in order - a length 0 counts as 1 tick. Valid until the
+// clip's next edit or removal. Yields nothing for no clip or an empty range
 void seq_events_iter_init(SEQUENCER *seq, int clip_id, uint32_t from,
-                          uint32_t to, uint32_t kinds, SEQ_EVENTS_ITER *it);
+                          uint32_t to, uint32_t kinds, uint32_t number,
+                          SEQ_EVENTS_ITER *it);
 // the next match, NULL past the last
 const SEQ_EVENT *seq_events_iter_next(SEQ_EVENTS_ITER *it);
 // writes up to cap of the iterator's matches. Returns how many match, however
 // many were written. out may be NULL for cap 0. 0 on error
 size_t seq_events_query(SEQUENCER *seq, int clip_id, uint32_t from,
-                        uint32_t to, uint32_t kinds, SEQ_EVENT *out,
-                        size_t cap);
+                        uint32_t to, uint32_t kinds, uint32_t number,
+                        SEQ_EVENT *out, size_t cap);
 // applies the edits in order, all or none. REMOVE and SET name events the
-// clip had before the call. Only NOTE is accepted. Pitch, velocity and lane
-// are clamped to their ranges. clamp_to_clip: an INSERT's start and length to the
-// clip's ticks, a SET's only where it changes them; without it they stay past
-// the end. Either way start + length stays within 32 bits, a kept length cut
-// to fit. SEQ_EVENTS_OK gives each INSERT of id 0 its new id; on an error
-// nothing changed
+// clip had before the call. A CC number past SEQ_CCS is refused, the other
+// fields are clamped to their kind's ranges, a value rounded. clamp_to_clip:
+// an INSERT's start and length to the clip's ticks, a SET's only where it
+// changes them; without it they stay past the end. Either way start + length
+// stays within 32 bits, a kept length cut to fit. SEQ_EVENTS_OK gives each
+// INSERT of id 0 its new id; on an error nothing changed
 SeqEventsResult seq_events_edit(SEQUENCER *seq, int clip_id, SEQ_EDIT *edits,
                                 size_t count, bool clamp_to_clip);
 // moves when an edit changed the clip's events. 0 on error, as for a new clip

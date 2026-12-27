@@ -333,13 +333,15 @@ bool ui_nav_list_session_toggle_linked(UI_NAV_LIST_SESSION *session);
 
 // notes a page holds: twice the most that overlap a tick (one per pitch), so
 // at least half are new
-#define UI_NAV_NOTE_PAGE 256
+#define UI_NAV_EVENT_PAGE 256
 
-// walks a clip's notes overlapping a tick range in order, reading them a page
+// walks a clip's events overlapping a tick range in order, reading them a page
 // of queries at a time. Fields are private
-typedef struct _ui_nav_note_iter{
+typedef struct _ui_nav_event_iter{
     UI_LAYER *ui_layer;
     ContextId clip;
+    uint32_t kinds;
+    uint32_t number;
     uint32_t to;
     uint32_t page_from;
     uint32_t span;
@@ -347,14 +349,15 @@ typedef struct _ui_nav_note_iter{
     uint32_t last_id;
     size_t count;
     size_t at;
-    DataSeqEvent page[UI_NAV_NOTE_PAGE];
-} UI_NAV_NOTE_ITER;
+    DataSeqEvent page[UI_NAV_EVENT_PAGE];
+} UI_NAV_EVENT_ITER;
 
-// the notes overlapping [from, to), as one query would give them
-void ui_nav_note_iter_init(UI_NAV_NOTE_ITER *it, UI_LAYER *ui_layer, ContextId clip,
-                           uint32_t from, uint32_t to);
-// the next note, NULL past the last. Valid until the next call
-const DataSeqEvent *ui_nav_note_iter_next(UI_NAV_NOTE_ITER *it);
+// the events overlapping [from, to) of kinds and number, as one
+// ui_layer_context_seq_query would give them
+void ui_nav_event_iter_init(UI_NAV_EVENT_ITER *it, UI_LAYER *ui_layer, ContextId clip,
+                            uint32_t from, uint32_t to, uint32_t kinds, uint32_t number);
+// the next event, NULL past the last. Valid until the next call
+const DataSeqEvent *ui_nav_event_iter_next(UI_NAV_EVENT_ITER *it);
 
 // what a note view shows: rows of step ticks from first, pitches low to high
 typedef struct _ui_nav_note_window{
@@ -537,6 +540,14 @@ DataActionResult ui_nav_note_session_length(UI_LAYER *ui_layer, UI_NAV_NOTE_SESS
 // remove the note under the cursor. OK on none
 DataActionResult ui_nav_note_session_delete(UI_LAYER *ui_layer, UI_NAV_NOTE_SESSION *session);
 
+// a controller's points in the cursor's row go, and unless value is NULL one
+// with it comes at the row's start. number: a CC's, else 0. OK on none,
+// ERR_INVALID for no controller
+DataActionResult ui_nav_note_session_point_set(UI_LAYER *ui_layer,
+                                               const UI_NAV_NOTE_SESSION *session,
+                                               uint16_t kind, uint16_t number,
+                                               const float *value);
+
 // a tick's bar, beat and step in the frame's meter and step, each from 1
 typedef struct _ui_nav_note_position{
     uint32_t bar;
@@ -546,28 +557,38 @@ typedef struct _ui_nav_note_position{
 
 UI_NAV_NOTE_POSITION ui_nav_note_position(const UI_NAV_NOTE_FRAME *frame, uint32_t tick);
 
-// A tracker: a note session whose columns are lanes as ui_nav_note_lanes lays
-// them out, one note at a time in each.
+// A tracker: a note session laid out in columns the UI opens and closes. A
+// column shows one lane's notes, as ui_nav_note_lanes lays them out, or one
+// controller's points.
 
-typedef struct _ui_nav_tracker_cell{
-    const UI_NAV_NOTE_LANE *note; // the first note starting in it, NULL for none
-    bool more;                    // more notes start in it
-    bool sounds;                  // a note from an earlier row sounds on in it
-} UI_NAV_TRACKER_CELL;
+typedef struct _ui_nav_column{
+    uint16_t kind;   // DATA_SEQ_NOTE for a lane, else the points' kind
+    uint16_t number; // a CC's number, else 0
+    uint16_t lane;   // a lane's, else 0
+} UI_NAV_COLUMN;
+
+// every column a clip can have
+#define UI_NAV_COLUMNS_MAX (DATA_SEQ_LANES + DATA_SEQ_CCS + 3)
 
 typedef struct _ui_nav_tracker{
     UI_NAV_NOTE_SESSION notes;
-    uint16_t first_lane; // in the first column
-    uint32_t lanes;      // columns the last layout made
-    size_t count;        // notes the window showed, laid out up to the cap
-    int octave;          // of note keys: its C is pitch (octave + 1) * 12, -1..9
-    bool enter_jumps;    // enter moves the cursor a jump, not a row
-    bool delete_jumps;   // delete moves the cursor a jump
+    UI_NAV_COLUMN columns[UI_NAV_COLUMNS_MAX]; // the open ones, left to right, each once
+    size_t column_count;
+    size_t cursor_column; // index in columns
+    int octave;           // of note keys: its C is pitch (octave + 1) * 12, -1..9
+    bool enter_jumps;     // enter moves the cursor a jump, not a row
+    bool delete_jumps;    // delete moves the cursor a jump
 } UI_NAV_TRACKER;
 
+typedef struct _ui_nav_tracker_cell{
+    DataSeqEvent first; // the first event starting in it, id 0 for none
+    bool more;          // more start in it
+    bool sounds;        // a note from an earlier row sounds on in it
+} UI_NAV_TRACKER_CELL;
+
 // open tracker on clip after closing the clip it holds. The tracker kept for
-// clip comes back, else a new one: ui_nav_note_session_open, the first lane,
-// octave 4. (clip, purpose) becomes an entry of state, so reconcile reports
+// clip comes back, else a new one: ui_nav_note_session_open, octave 4, no
+// columns. (clip, purpose) becomes an entry of state, so reconcile reports
 // clip's changes. false, tracker untouched, when clip has no playhead; false,
 // tracker closed, when out of memory
 bool ui_nav_tracker_open(UI_LAYER *ui_layer, UI_STATE *state, UiPurpose purpose,
@@ -578,18 +599,47 @@ bool ui_nav_tracker_open(UI_LAYER *ui_layer, UI_STATE *state, UiPurpose purpose,
 void ui_nav_tracker_close(UI_LAYER *ui_layer, UI_STATE *state, UiPurpose purpose,
                           UI_NAV_TRACKER *tracker);
 
-// lay the session out in up to rows rows and lanes columns, scrolled to the
-// cursor's lane: cells[row * lanes + column] for the frame's rows, pointing
-// into notes, which gets up to cap of the window's notes (the rest are left
-// out). frame.at is the cursor's note when it starts in the cursor's cell,
-// else the first note starting there. false when the clip is gone or rows or
-// lanes is 0
-bool ui_nav_tracker_layout(UI_LAYER *ui_layer, UI_NAV_TRACKER *tracker, uint32_t rows,
-                           uint32_t lanes, UI_NAV_TRACKER_CELL *cells, UI_NAV_NOTE_LANE *notes,
-                           size_t cap);
+// index of column among the open ones. SIZE_MAX when it is not open
+size_t ui_nav_tracker_column_find(const UI_NAV_TRACKER *tracker, UI_NAV_COLUMN column);
 
-// the cursor by lanes to the right (left when negative), as go
-void ui_nav_tracker_lane(UI_NAV_TRACKER *tracker, int by);
+// the column the cursor is in, NULL when none is open
+const UI_NAV_COLUMN *ui_nav_tracker_cursor_column(const UI_NAV_TRACKER *tracker);
+
+// open column at index at (at the end when past it) and put the cursor in it.
+// One already open stays where it is and takes the cursor. false for one a
+// clip can not have
+bool ui_nav_tracker_column_open(UI_NAV_TRACKER *tracker, UI_NAV_COLUMN column, size_t at);
+
+// close the column at index at, its events stay in the clip. The cursor in it
+// goes to the next column, or the previous when it was the last. false for the
+// only column or when there is no such index
+bool ui_nav_tracker_column_close(UI_NAV_TRACKER *tracker, size_t at);
+
+// the cursor to the column at index at, kept among the open ones, as
+// ui_nav_note_session_go
+void ui_nav_tracker_column_go(UI_NAV_TRACKER *tracker, int64_t at);
+
+// open a column for everything of kinds (DATA_SEQ_KIND_BIT) that starts
+// before the clip's end: a lane after the next lower one, a controller before
+// the first lane. The cursor stays in its column
+void ui_nav_tracker_columns_open_used(UI_LAYER *ui_layer, UI_NAV_TRACKER *tracker,
+                                      uint32_t kinds);
+
+// how many events starting before clip's end column shows, open or not
+size_t ui_nav_column_events(UI_LAYER *ui_layer, ContextId clip, UI_NAV_COLUMN column);
+
+// lay the session out in up to rows rows. The cursor's column becomes the one
+// its note is shown in; when that one is not open the cursor leaves the note.
+// frame.at is the cursor's note, else the first one starting in its row and
+// column. false when the clip is gone or rows is 0
+bool ui_nav_tracker_layout(UI_LAYER *ui_layer, UI_NAV_TRACKER *tracker, uint32_t rows);
+
+// fill the cells of the columns at the indexes in shown, each once, for the
+// rows of the last layout: cells[row * shown_count + i] is shown[i]'s, with
+// room for frame.rows rows. false, cells untouched, when an index has no
+// column
+bool ui_nav_tracker_cells(UI_LAYER *ui_layer, const UI_NAV_TRACKER *tracker,
+                          const size_t *shown, size_t shown_count, UI_NAV_TRACKER_CELL *cells);
 
 // octave up by octaves (down when negative), kept in -1..9. false when it did
 // not change
@@ -598,14 +648,20 @@ bool ui_nav_tracker_octave(UI_NAV_TRACKER *tracker, int by);
 // a note key: the note under the cursor takes pitch, else a new note with the
 // session's velocity and length goes in at the cursor's row and lane
 // (ui_nav_note_lane_insert). Then a row down (a jump with enter_jumps), unless
-// following. ERR_INVALID for a pitch past 127
+// following. ERR_INVALID for a pitch past 127 or outside a lane
 DataActionResult ui_nav_tracker_enter(UI_LAYER *ui_layer, UI_NAV_TRACKER *tracker,
                                       uint16_t pitch);
+
+// ui_nav_note_session_point_set in the cursor's column, then the cursor moves
+// as in ui_nav_tracker_enter. ERR_INVALID outside a controller's column
+DataActionResult ui_nav_tracker_enter_value(UI_LAYER *ui_layer, UI_NAV_TRACKER *tracker,
+                                            float value);
 
 // ui_nav_note_session_length, a longer note ending by the next one in its lane
 DataActionResult ui_nav_tracker_length(UI_LAYER *ui_layer, UI_NAV_TRACKER *tracker,
                                        bool longer);
 
-// ui_nav_note_session_delete, then with delete_jumps a jump down (up when
-// back), on no note too, unless following
+// remove the note under the cursor, in a controller's column the row's points.
+// Then with delete_jumps a jump down (up when back), on nothing too, unless
+// following
 DataActionResult ui_nav_tracker_delete(UI_LAYER *ui_layer, UI_NAV_TRACKER *tracker, bool back);

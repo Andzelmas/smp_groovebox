@@ -4,6 +4,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+// a centred bend's data bytes are 0 and this
+#define MIDI_BEND_CENTRE_MSB 64
+
 // one ub item, starts UB_ALIGN aligned so frame is a plain load
 typedef struct _midi_item {
     uint32_t frame;
@@ -161,6 +164,46 @@ void midi_buf_merge(MIDI_BUF *dst, const MIDI_BUF *const *srcs, uint32_t n) {
         midi_buf_push(dst, ev.frame, ev.data, ev.size);
     for (uint32_t i = it.n; i < n; i++)
         atomic_fetch_add(&dst->dropped, midi_buf_count(srcs[i]));
+}
+
+static void ctl_held_set(uint16_t *chs, const uint8_t *data, bool off_rest) {
+    uint16_t ch = (uint16_t)(1U << midi_channel(data));
+    *chs = off_rest ? *chs | ch : *chs & (uint16_t)~ch;
+}
+
+void midi_ctl_held_msg(MIDI_CTL_HELD *held, const uint8_t *data) {
+    uint8_t type = midi_type(data);
+    if (type == MIDI_CC && (data[1] & 0x7F) == MIDI_CC_SUSTAIN)
+        ctl_held_set(&held->pedals, data, (data[2] & 0x7F) != 0);
+    else if (type == MIDI_PITCH_BEND)
+        ctl_held_set(&held->bends, data,
+                     (data[1] & 0x7F) != 0 ||
+                         (data[2] & 0x7F) != MIDI_BEND_CENTRE_MSB);
+    else if (type == MIDI_CHANNEL_PRESSURE)
+        ctl_held_set(&held->pressures, data, (data[1] & 0x7F) != 0);
+}
+
+// the message type d1 d2 on each channel of chs
+static bool ctl_held_rest(uint16_t *chs, uint8_t type, uint8_t d1, uint8_t d2,
+                          MIDI_BUF *buf, uint32_t keep) {
+    while (*chs) {
+        uint8_t msg[3] = {(uint8_t)(type | __builtin_ctz(*chs)), d1, d2};
+        uint32_t size = midi_expected_size(type);
+        if (!midi_buf_fits(buf, size, keep) ||
+            !midi_buf_push(buf, 0, msg, size))
+            return false;
+        *chs &= (uint16_t)(*chs - 1);
+    }
+    return true;
+}
+
+bool midi_ctl_held_end(MIDI_CTL_HELD *held, MIDI_BUF *buf, uint32_t keep) {
+    return ctl_held_rest(&held->pedals, MIDI_CC, MIDI_CC_SUSTAIN, 0, buf,
+                         keep) &&
+           ctl_held_rest(&held->bends, MIDI_PITCH_BEND, 0, MIDI_BEND_CENTRE_MSB,
+                         buf, keep) &&
+           ctl_held_rest(&held->pressures, MIDI_CHANNEL_PRESSURE, 0, 0, buf,
+                         keep);
 }
 
 uint32_t midi_buf_dropped_take(MIDI_BUF *buf) {

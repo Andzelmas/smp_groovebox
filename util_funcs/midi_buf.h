@@ -22,6 +22,7 @@ enum MidiType {
 
 // release velocity a note-on with velocity 0 gets as a note-off
 #define MIDI_RELEASE_VELOCITY_DEFAULT 64
+#define MIDI_CC_SUSTAIN 64
 // max sources midi_buf_merge takes
 #define MIDI_BUF_MERGE_MAX 16
 
@@ -44,6 +45,14 @@ typedef struct _midi_buf_merge_iter {
     MIDI_EVENT heads[MIDI_BUF_MERGE_MAX];
     bool live[MIDI_BUF_MERGE_MAX];
 } MIDI_BUF_MERGE_ITER;
+
+// channels whose sustain pedal, pitch bend and pressure a run of messages left
+// off rest, a bit each
+typedef struct _midi_ctl_held {
+    uint16_t pedals;
+    uint16_t bends;
+    uint16_t pressures;
+} MIDI_CTL_HELD;
 
 // size a message with this status byte has. 0 for a data byte and for sysex,
 // whose size is variable
@@ -137,6 +146,15 @@ bool midi_buf_merge_next(MIDI_BUF_MERGE_ITER *it, MIDI_EVENT *ev,
 // clear it first. Same frame: the lower source index first. dst must not be
 // one of srcs. Sources past MIDI_BUF_MERGE_MAX count as dropped
 void midi_buf_merge(MIDI_BUF *dst, const MIDI_BUF *const *srcs, uint32_t n);
+
+// the next message of the run. Its data bytes' top bits are ignored
+void midi_ctl_held_msg(MIDI_CTL_HELD *held, const uint8_t *data);
+static inline bool midi_ctl_held_any(const MIDI_CTL_HELD *held) {
+    return held->pedals || held->bends || held->pressures;
+}
+// pushes them back to rest at frame 0 while keep bytes stay free, each cleared
+// as it goes in. false when some had no room
+bool midi_ctl_held_end(MIDI_CTL_HELD *held, MIDI_BUF *buf, uint32_t keep);
 
 // events dropped since the last call
 // [main-thread]

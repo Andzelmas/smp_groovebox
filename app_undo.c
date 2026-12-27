@@ -366,15 +366,15 @@ static const HISTORY_KIND backend_link_kind = {
     .restore = backend_link_restore,
 };
 
-// NOTES: target is the clip, the image the notes a step touched, sorted by
-// id - present 0 for one the clip did not hold
+// NOTES: target is the clip, the image the events a step touched, notes and
+// controller points, sorted by id - present 0 for one the clip did not hold
 typedef struct {
     uint32_t id;
     uint32_t start;
     uint32_t length;
     uint16_t kind;
     uint16_t number;
-    int32_t value;
+    float value;
     uint16_t lane;
     uint16_t present;
 } UNDO_NOTE;
@@ -444,7 +444,8 @@ static void notes_each(SEQUENCER *seq, int clip, const UNDO_NOTE *like,
                        void (*fn)(void *arg, size_t at, const SEQ_EVENT *ev),
                        void *arg) {
     SEQ_EVENTS_ITER it;
-    seq_events_iter_init(seq, clip, 0, UINT32_MAX, SEQ_KINDS_ALL, &it);
+    seq_events_iter_init(seq, clip, 0, UINT32_MAX, SEQ_KINDS_ALL,
+                         SEQ_NUMBER_ANY, &it);
     for (const SEQ_EVENT *ev; (ev = seq_events_iter_next(&it));) {
         const UNDO_NOTE *at =
             bsearch(&ev->id, like, count, sizeof(UNDO_NOTE), note_id_cmp);
@@ -755,7 +756,8 @@ static void exist_clip_write(IMAGE_W *w, SEQUENCER *seq, int clip) {
     size_t at = w_count_at(w);
     uint32_t count = 0;
     SEQ_EVENTS_ITER it;
-    seq_events_iter_init(seq, clip, 0, UINT32_MAX, SEQ_KINDS_ALL, &it);
+    seq_events_iter_init(seq, clip, 0, UINT32_MAX, SEQ_KINDS_ALL,
+                         SEQ_NUMBER_ANY, &it);
     for (const SEQ_EVENT *ev; (ev = seq_events_iter_next(&it)); count++) {
         UNDO_NOTE note = note_image(ev);
         w_put(w, &note, sizeof(note));
