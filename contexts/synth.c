@@ -28,8 +28,6 @@
 // synth_osc_build_value's curve mapping so they can't drift out of sync
 #define SYNTH_ADSR_TIME_MIN 0.0
 #define SYNTH_ADSR_TIME_MAX 5.0
-// how many samples math_ramp_val_get_value smooths the Amp param over,
-#define SYNTH_AMP_INTERP_SAMPLES 400
 // how long a voice's amp ramps take, in seconds
 #define SYNTH_VOICE_AMP_RAMP_SECS 0.002
 // the increments that the semitones will be incremented or decreased by the
@@ -98,7 +96,10 @@ typedef struct _synth_voice {
 
 // an oscillator's param values for this cycle
 typedef struct _synth_osc_vals {
+    // Amp moves from amp to amp_end over the cycle, amp_step a frame
     PARAM_T amp;
+    PARAM_T amp_end;
+    PARAM_T amp_step;
     PARAM_T freq;
     PARAM_T octave;
     PARAM_T wobble;
@@ -129,8 +130,6 @@ typedef struct _synth_osc {
     // these - never by a literal position, and never via a lookup, which
     // would scan.
     int val_id[SYNTH_PARAM_COUNT];
-    // smooths the raw Amp param on [audio-thread] reads
-    MATH_RAMP_VAL *amp_smooth;
     // [audio-thread] read once per cycle by synth_osc_params_read_rt
     SYNTH_OSC_VALS vals;
     // which voice played last
@@ -270,6 +269,7 @@ static SYNTH_ADSR *synth_init_adsr(SAMPLE_T samplerate) {
 // params
 static PARAM_T synth_osc_build_value(const void *user_data, int val_id,
                                      PARAM_T raw_val, unsigned int rt_params) {
+    (void)rt_params;
     SYNTH_OSC *osc = (SYNTH_OSC *)user_data;
     if (!osc)
         return raw_val;
@@ -289,15 +289,6 @@ static PARAM_T synth_osc_build_value(const void *user_data, int val_id,
             osc->synth_data->amp_to_exp, val_norm);
         return fit_range(1.0, 0.0, SYNTH_ADSR_TIME_MAX, SYNTH_ADSR_TIME_MIN,
                          val_curve);
-    }
-
-    // Amp: smoothed so a fast knob turn doesn't click - only ever
-    // read this way on [audio-thread] (rt_params == 1), matching every
-    // existing param_get_value call site for this param
-    if (val_id == osc->val_id[SYNTH_PARAM_AMP] && rt_params == 1) {
-        if (!osc->amp_smooth)
-            return raw_val;
-        return math_ramp_val_get_value(osc->amp_smooth, raw_val);
     }
 
     return raw_val;
@@ -595,10 +586,6 @@ SYNTH_DATA *synth_init(SAMPLE_T sample_rate, unsigned int with_metronome,
             cur_voice->osc_table = NULL;
         }
 
-        // Amp is smoothed on [audio-thread] reads by
-        // synth_osc_build_value
-        cur_osc->amp_smooth =
-            math_ramp_val_init(fabs(1.0 - 0.00001), SYNTH_AMP_INTERP_SAMPLES);
         PRM_CONT_USER_DATA osc_params_user_data = {
             .user_data = (void *)cur_osc,
             .build_value = synth_osc_build_value,
@@ -758,10 +745,12 @@ static void synth_adsr_update(SYNTH_ADSR *adsr, PARAM_T a, PARAM_T d, PARAM_T s,
     adsr->samplerate = samplerate;
 }
 
-// once per cycle - the Amp read steps its smoothing ramp
-static void synth_osc_params_read_rt(SYNTH_OSC *osc) {
+static void synth_osc_params_read_rt(SYNTH_OSC *osc, NFRAMES_T nframes) {
     SYNTH_OSC_VALS *vals = &(osc->vals);
-    vals->amp = param_get_value(osc->params, osc->val_id[SYNTH_PARAM_AMP], 1);
+    vals->amp = vals->amp_end;
+    vals->amp_end =
+        param_get_value(osc->params, osc->val_id[SYNTH_PARAM_AMP], 1);
+    vals->amp_step = (vals->amp_end - vals->amp) / (PARAM_T)nframes;
     vals->freq = param_get_value(osc->params, osc->val_id[SYNTH_PARAM_FREQ], 1);
     vals->octave =
         param_get_value(osc->params, osc->val_id[SYNTH_PARAM_OCTAVE], 1);
@@ -867,12 +856,13 @@ static void synth_process_osc_voices(SYNTH_DATA *synth_data, SYNTH_OSC *osc,
             PARAM_T wave_sample_R = wave_sample_L;
             osc_updatePhase(osc_table, &(cur_voice->vco_ph), freq_final);
 
+            PARAM_T amp = vals->amp + vals->amp_step * (PARAM_T)(j + 1);
             PARAM_T interp_amp_in_L = math_ramp_val_get_value(
                 cur_voice->vco_amp_L,
-                vals->amp * adsr_amp * spread_mult_L * midi_amp);
+                amp * adsr_amp * spread_mult_L * midi_amp);
             PARAM_T interp_amp_in_R = math_ramp_val_get_value(
                 cur_voice->vco_amp_R,
-                vals->amp * adsr_amp * spread_mult_R * midi_amp);
+                amp * adsr_amp * spread_mult_R * midi_amp);
 
             osc->out_L[j] +=
                 wave_sample_L * math_range_table_convert_value(
@@ -1081,7 +1071,7 @@ bool synth_osc_process_rt(void *osc_ptr, NFRAMES_T nframes) {
     if (!synth_osc_outs_rt(osc, nframes))
         return false;
 
-    synth_osc_params_read_rt(osc);
+    synth_osc_params_read_rt(osc, nframes);
     // osc 0 is the metronome, if there is one
     if (osc->id == 0 && synth_data->with_metronome == 1)
         synth_metronome_process_rt(synth_data, osc, nframes);
@@ -1199,9 +1189,6 @@ static int synth_clean_osc(SYNTH_DATA *synth_data, SYNTH_OSC *synth_osc) {
     if (synth_osc->params)
         param_clean_param_container(synth_osc->params);
     synth_osc->params = NULL;
-    if (synth_osc->amp_smooth)
-        free(synth_osc->amp_smooth);
-    synth_osc->amp_smooth = NULL;
     if (synth_osc->osc_voices) {
         for (unsigned int i = 0; i < synth_osc->num_voices; i++) {
             SYNTH_VOICE *cur_voice = &(synth_osc->osc_voices[i]);
