@@ -7,7 +7,7 @@
 // ONLY new/free/dropped_take on [main-thread] others in a thread
 // ([audio-thread]) that fills the buffers
 
-// max buffers control_buf_merge takes
+// max sources control_buf_merge takes
 #define CONTROL_BUF_MERGE_MAX 16
 
 typedef enum {
@@ -34,6 +34,11 @@ typedef struct _control_buf_iter {
     uint32_t idx;
 } CONTROL_BUF_ITER;
 
+typedef struct _control_buf_merge_iter {
+    uint32_t n;
+    CONTROL_BUF_ITER its[CONTROL_BUF_MERGE_MAX];
+} CONTROL_BUF_MERGE_ITER;
+
 // capacity in records
 // [main-thread]
 CONTROL_BUF *control_buf_new(uint32_t capacity);
@@ -56,10 +61,17 @@ CONTROL_BUF_ITER control_buf_iter(const CONTROL_BUF *buf);
 // next record in frame order, false at the end
 bool control_buf_next(CONTROL_BUF_ITER *it, CONTROL_REC *rec);
 
-// pushes the records of srcs to dst ordered by frame, after what dst holds -
-// clear it first. Same frame: the lower index in srcs first. NULL ones are
-// empty, dst must not be one of srcs. Those past CONTROL_BUF_MERGE_MAX count as
-// dropped
+// walks the first CONTROL_BUF_MERGE_MAX of srcs together, ordered by frame.
+// Same frame: the lower index in srcs first. NULL ones are empty
+CONTROL_BUF_MERGE_ITER control_buf_merge_iter(const CONTROL_BUF *const *srcs,
+                                              uint32_t n);
+// next record and its index in srcs, false at the end
+bool control_buf_merge_next(CONTROL_BUF_MERGE_ITER *it, CONTROL_REC *rec,
+                            uint32_t *src);
+
+// pushes the records of srcs to dst in that order, after what dst holds - clear
+// it first. dst must not be one of srcs. Those past CONTROL_BUF_MERGE_MAX count
+// as dropped
 void control_buf_merge(CONTROL_BUF *dst, const CONTROL_BUF *const *srcs,
                        uint32_t n);
 

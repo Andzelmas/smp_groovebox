@@ -2627,6 +2627,9 @@ static DataActionResult root_graph_connect_do(APP_INFO *app_data,
     GraphPortInfo source;
     if (!graph_port_by_key(graph, source_val & CTXID_LOCAL_MASK, &source))
         return DATA_ACTION_ERR_STALE;
+    // not in the lists, its edges are not made by hand
+    if (source.type == PORT_TYPE_CONTROL)
+        return DATA_ACTION_ERR_INVALID;
 
     size_t connects = 0;
     for (size_t i = 0; i < req->connect.target_count; i++) {
@@ -3308,12 +3311,28 @@ static void app_data_push_param_changes(APP_INFO *app_data,
 }
 
 // GRAPH_DROPS_FN
-static void app_log_midi_drops(void *arg, const GraphPortInfo *port,
-                               uint32_t dropped) {
+static void app_log_graph_drops(void *arg, const GraphPortInfo *port,
+                                uint32_t dropped) {
     const char *owner =
         owner_label((APP_INFO *)arg, port->owner_tag, port->owner_uid);
-    log_append_logfile("%s %s: %u MIDI events dropped\n", owner ? owner : "?",
-                       port->name, dropped);
+    log_append_logfile("%s %s: %u %s dropped\n", owner ? owner : "?",
+                       port->name, dropped,
+                       port->type == PORT_TYPE_MIDI ? "MIDI events"
+                                                    : "param values");
+}
+
+// GRAPH_REFUSED_FN
+static void app_log_control_refused(void *arg, const GraphPortInfo *from,
+                                    const GraphPortInfo *to) {
+    APP_INFO *app_data = (APP_INFO *)arg;
+    const char *from_owner =
+        owner_label(app_data, from->owner_tag, from->owner_uid);
+    const char *to_owner = owner_label(app_data, to->owner_tag, to->owner_uid);
+    log_append_logfile("%s %s -> %s %s: plays %d params at most, more are "
+                       "refused\n",
+                       from_owner ? from_owner : "?", from->name,
+                       to_owner ? to_owner : "?", to->name,
+                       GRAPH_CONTROL_PAIRS_MAX);
 }
 
 // SEQ_DROPS_FN
@@ -3604,7 +3623,10 @@ void app_data_update(void *root_user_data) {
     if (audio_backend_latency_update(app_data->backend))
         log_append_logfile("Exposed port latency capped - a loop through "
                            "another program?\n");
-    graph_midi_drops_take(app_data->graph, app_log_midi_drops, app_data);
+    graph_midi_drops_take(app_data->graph, app_log_graph_drops, app_data);
+    graph_control_drops_take(app_data->graph, app_log_graph_drops, app_data);
+    graph_control_refused_take(app_data->graph, app_log_control_refused,
+                               app_data);
     seq_drops_take(app_data->seq, app_log_seq_drops, app_data);
 
     // now that all rt->ui messages are drained, turn each module's "my contents

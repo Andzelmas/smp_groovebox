@@ -30,6 +30,9 @@
 // takes 8
 #define MIDI_PORT_BUF_SIZE 4096
 
+// param records one control port holds per cycle (CONTROL_BUF capacity)
+#define CONTROL_PORT_BUF_RECS 1024
+
 // max length for unique ids that use char* (for example the clap unique
 // id for plugins)
 #define MAX_UNIQUE_ID_STRING 128
