@@ -5,6 +5,7 @@
 #include "../util_funcs/ring_buffer.h"
 #include "../util_funcs/string_funcs.h"
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -57,7 +58,23 @@ typedef struct _params_param_rt {
     void *cookie;
     // val never reached the ui side (full rt_to_ui queue), see param_rt_resend
     bool resend;
+    // the first of its sources in the container's played, -1 = none. val is
+    // the base they play over
+    int played;
+    // the played value for the ui side, NaN = not played
+    _Atomic(PARAM_T) ui_played;
 } PRM_PARAM_RT;
+
+// a source that plays a param
+typedef struct _param_played {
+    uint32_t source_tag;
+    uint32_t source_uid;
+    ControlKind kind;
+    PARAM_T value;
+    // the same param's next one in the order they started, or the next free
+    // entry. -1 = the last
+    int next;
+} PRM_PLAYED;
 
 // the user's values for one param, each in effect only with its paramUserSet
 // bit in set
@@ -128,18 +145,25 @@ typedef struct _param_category {
     char name[MAX_CATEGORY_SEGMENT];
 } PRM_PARAM_CATEGORY;
 
-// one entry of the container's owner_id -> val_id index
-typedef struct _param_owner_entry {
-    uint32_t owner_id;
+typedef struct _param_id_entry {
+    uint32_t id;
     int val_id;
-} PRM_OWNER_ENTRY;
+} PRM_ID_ENTRY;
+
+// every alive param as id -> val_id, sorted by id then val_id for a binary
+// search
+typedef struct _param_id_index {
+    PRM_ID_ENTRY *entries;
+    unsigned int count;
+    unsigned int max;
+} PRM_ID_INDEX;
 
 typedef struct _params_container {
     // the parameter arrays - each element is its OWN malloc'd PRM_PARAM_RT/UI.
     // That's deliberate: param_add_param grows these OUTER arrays with
     // realloc, which is only safe because they hold pointer VALUES. rt_params
-    // should be touched only by the rt thread, and the ui_params only by the ui
-    // thread.
+    // should be touched only by the rt thread (but for ui_played), and the
+    // ui_params only by the ui thread.
     PRM_PARAM_RT **rt_params;
     PRM_PARAM_UI **ui_params;
     // how many parameters are there
@@ -167,14 +191,18 @@ typedef struct _params_container {
     // grows and every index below it is alive.
     PRM_PARAM_CATEGORY **categories;
     unsigned int num_categories;
-    // every alive param as owner_id -> val_id, sorted by owner_id then val_id
-    // for param_find_owner_id's binary search. One index for both sides - a
-    // param's owner_id and val_id are the same on both and never change.
-    // Changes only where rt_params does (param_add_param, params_container_
-    // resync), so the rt side reads it under the same rule.
-    PRM_OWNER_ENTRY *owner_index;
-    unsigned int owner_index_count;
-    unsigned int owner_index_max;
+    // for param_find_owner_id and param_find_uid. One index for both sides - a
+    // param's ids and val_id are the same on both and never change. Changes
+    // only where rt_params does (param_add_param, params_container_resync), so
+    // the rt side reads it under the same rule.
+    PRM_ID_INDEX owner_index;
+    PRM_ID_INDEX uid_index;
+    // PARAM_PLAYED_MAX entries, NULL without a control_in. Each is in its
+    // param's list or in the free one - rt only
+    PRM_PLAYED *played;
+    int played_free;
+    // written on [audio-thread], taken on [main-thread]
+    atomic_uint played_refused;
     // every key ever added or given user values; the slot is the val_id of
     // the live param holding it, INTERN_SLOT_NONE when none does. ui-only
     INTERN_TABLE keys;
@@ -250,16 +278,15 @@ static PRM_USER_VALUES param_user_find(const PRM_USER_VALUES *table,
     return table[key - 1];
 }
 
-// position of the first owner index entry not below (owner_id, val_id)
-static unsigned int param_owner_index_lower(const PRM_CONTAIN *param_container,
-                                            uint32_t owner_id, int val_id) {
+// position of the first entry not below (id, val_id)
+static unsigned int param_index_lower(const PRM_ID_INDEX *index, uint32_t id,
+                                      int val_id) {
     unsigned int low = 0;
-    unsigned int high = param_container->owner_index_count;
+    unsigned int high = index->count;
     while (low < high) {
         unsigned int mid = low + (high - low) / 2;
-        const PRM_OWNER_ENTRY *entry = &param_container->owner_index[mid];
-        if (entry->owner_id < owner_id ||
-            (entry->owner_id == owner_id && entry->val_id < val_id))
+        const PRM_ID_ENTRY *entry = &index->entries[mid];
+        if (entry->id < id || (entry->id == id && entry->val_id < val_id))
             low = mid + 1;
         else
             high = mid;
@@ -267,49 +294,89 @@ static unsigned int param_owner_index_lower(const PRM_CONTAIN *param_container,
     return low;
 }
 
-// room for one more owner index entry, so the insert itself cannot fail.
-// false on allocation failure
-static bool param_owner_index_reserve(PRM_CONTAIN *param_container) {
-    if (param_container->owner_index_count < param_container->owner_index_max)
+// id's lowest val_id, -1 if not found
+static int param_index_find(const PRM_ID_INDEX *index, uint32_t id) {
+    // val_ids are never negative, so -1 lands on the lowest one
+    unsigned int pos = param_index_lower(index, id, -1);
+    if (pos >= index->count || index->entries[pos].id != id)
+        return -1;
+    return index->entries[pos].val_id;
+}
+
+// room for one more entry, so the insert itself cannot fail. false on
+// allocation failure
+static bool param_index_reserve(PRM_ID_INDEX *index) {
+    if (index->count < index->max)
         return true;
-    unsigned int new_max = param_container->owner_index_max
-                               ? param_container->owner_index_max * 2
-                               : 32;
-    PRM_OWNER_ENTRY *grown = realloc(param_container->owner_index,
-                                     new_max * sizeof(PRM_OWNER_ENTRY));
+    unsigned int new_max = index->max ? index->max * 2 : 32;
+    PRM_ID_ENTRY *grown =
+        realloc(index->entries, new_max * sizeof(PRM_ID_ENTRY));
     if (!grown)
         return false;
-    param_container->owner_index = grown;
-    param_container->owner_index_max = new_max;
+    index->entries = grown;
+    index->max = new_max;
     return true;
 }
 
-// needs param_owner_index_reserve first
-static void param_owner_index_insert(PRM_CONTAIN *param_container,
-                                     uint32_t owner_id, int val_id) {
-    unsigned int pos =
-        param_owner_index_lower(param_container, owner_id, val_id);
-    PRM_OWNER_ENTRY *index = param_container->owner_index;
-    memmove(&index[pos + 1], &index[pos],
-            (param_container->owner_index_count - pos) *
-                sizeof(PRM_OWNER_ENTRY));
-    index[pos] = (PRM_OWNER_ENTRY){.owner_id = owner_id, .val_id = val_id};
-    param_container->owner_index_count++;
+// needs param_index_reserve first
+static void param_index_insert(PRM_ID_INDEX *index, uint32_t id, int val_id) {
+    unsigned int pos = param_index_lower(index, id, val_id);
+    PRM_ID_ENTRY *entries = index->entries;
+    memmove(&entries[pos + 1], &entries[pos],
+            (index->count - pos) * sizeof(PRM_ID_ENTRY));
+    entries[pos] = (PRM_ID_ENTRY){.id = id, .val_id = val_id};
+    index->count++;
 }
 
-static void param_owner_index_remove(PRM_CONTAIN *param_container,
-                                     uint32_t owner_id, int val_id) {
-    unsigned int pos =
-        param_owner_index_lower(param_container, owner_id, val_id);
-    if (pos >= param_container->owner_index_count)
+static void param_index_remove(PRM_ID_INDEX *index, uint32_t id, int val_id) {
+    unsigned int pos = param_index_lower(index, id, val_id);
+    if (pos >= index->count)
         return;
-    PRM_OWNER_ENTRY *index = param_container->owner_index;
-    if (index[pos].owner_id != owner_id || index[pos].val_id != val_id)
+    PRM_ID_ENTRY *entries = index->entries;
+    if (entries[pos].id != id || entries[pos].val_id != val_id)
         return;
-    param_container->owner_index_count--;
-    memmove(&index[pos], &index[pos + 1],
-            (param_container->owner_index_count - pos) *
-                sizeof(PRM_OWNER_ENTRY));
+    index->count--;
+    memmove(&entries[pos], &entries[pos + 1],
+            (index->count - pos) * sizeof(PRM_ID_ENTRY));
+}
+
+// takes the source at *link out of its param's list
+static void param_played_unlink(PRM_CONTAIN *param_container, int *link) {
+    int idx = *link;
+    *link = param_container->played[idx].next;
+    param_container->played[idx].next = param_container->played_free;
+    param_container->played_free = idx;
+}
+
+// what the rt side plays, the base when no source does
+static PARAM_T param_played_value(const PRM_CONTAIN *param_container,
+                                  const PRM_PARAM_RT *cur_param) {
+    if (cur_param->played < 0)
+        return cur_param->val;
+    PARAM_T val = cur_param->val;
+    PARAM_T offsets = 0;
+    for (int i = cur_param->played; i >= 0;
+         i = param_container->played[i].next) {
+        const PRM_PLAYED *source = &param_container->played[i];
+        if (source->kind == CONTROL_SET)
+            val = source->value;
+        else
+            offsets += source->value;
+    }
+    return param_clamp(val + offsets, cur_param->min_val, cur_param->max_val);
+}
+
+// after a change to a played param: the ui side sees its value, and it is
+// marked for the owner unless that is what the owner has
+static void param_played_update(const PRM_CONTAIN *param_container,
+                                PRM_PARAM_RT *cur_param, PARAM_T owner_has) {
+    PARAM_T val = param_played_value(param_container, cur_param);
+    if (val != owner_has)
+        cur_param->val_changed = 1;
+    // relaxed: the ui reads nothing else with it
+    atomic_store_explicit(&cur_param->ui_played,
+                          cur_param->played < 0 ? NAN : val,
+                          memory_order_relaxed);
 }
 
 PRM_CONTAIN *
@@ -330,9 +397,11 @@ params_init_param_container(const PRM_CONT_USER_DATA *user_data_per_container) {
     param_container->ui_resend = false;
     param_container->categories = NULL;
     param_container->num_categories = 0;
-    param_container->owner_index = NULL;
-    param_container->owner_index_count = 0;
-    param_container->owner_index_max = 0;
+    param_container->owner_index = (PRM_ID_INDEX){0};
+    param_container->uid_index = (PRM_ID_INDEX){0};
+    param_container->played = NULL;
+    param_container->played_free = -1;
+    atomic_init(&param_container->played_refused, 0);
     param_container->keys = (INTERN_TABLE){0};
     param_container->user_table = NULL;
     param_container->user_count = 0;
@@ -340,6 +409,7 @@ params_init_param_container(const PRM_CONT_USER_DATA *user_data_per_container) {
     param_container->user_data.user_data = NULL;
     param_container->user_data.build_value = NULL;
     param_container->user_data.val_to_string = NULL;
+    param_container->user_data.control_in = false;
     if (user_data_per_container) {
         param_container->user_data.user_data =
             user_data_per_container->user_data;
@@ -347,6 +417,8 @@ params_init_param_container(const PRM_CONT_USER_DATA *user_data_per_container) {
             user_data_per_container->build_value;
         param_container->user_data.val_to_string =
             user_data_per_container->val_to_string;
+        param_container->user_data.control_in =
+            user_data_per_container->control_in;
     }
 
     param_container->param_rt_to_ui = ring_buffer_init(
@@ -356,6 +428,17 @@ params_init_param_container(const PRM_CONT_USER_DATA *user_data_per_container) {
     if (!param_container->param_rt_to_ui || !param_container->param_ui_to_rt) {
         param_clean_param_container(param_container);
         return NULL;
+    }
+    if (param_container->user_data.control_in) {
+        param_container->played = malloc(PARAM_PLAYED_MAX * sizeof(PRM_PLAYED));
+        if (!param_container->played) {
+            param_clean_param_container(param_container);
+            return NULL;
+        }
+        for (int i = 0; i < PARAM_PLAYED_MAX; i++)
+            param_container->played[i].next =
+                i + 1 < PARAM_PLAYED_MAX ? i + 1 : -1;
+        param_container->played_free = 0;
     }
 
     return param_container;
@@ -404,7 +487,8 @@ int param_add_param(PRM_CONTAIN *param_container, const char *name,
         free(new_rt_param);
         return -1;
     }
-    if (!param_owner_index_reserve(param_container)) {
+    if (!param_index_reserve(&param_container->owner_index) ||
+        !param_index_reserve(&param_container->uid_index)) {
         free(new_rt_param);
         free(new_ui_param);
         return -1;
@@ -451,7 +535,8 @@ int param_add_param(PRM_CONTAIN *param_container, const char *name,
 
     param_container->rt_params[idx] = new_rt_param;
     param_container->ui_params[idx] = new_ui_param;
-    param_owner_index_insert(param_container, owner_id, (int)idx);
+    param_index_insert(&param_container->owner_index, owner_id, (int)idx);
+    param_index_insert(&param_container->uid_index, uid, (int)idx);
     intern_set_slot(&param_container->keys, key_id, idx);
 
     new_rt_param->val = val;
@@ -462,6 +547,8 @@ int param_add_param(PRM_CONTAIN *param_container, const char *name,
     new_rt_param->owner_id = owner_id;
     new_rt_param->cookie = cookie;
     new_rt_param->resend = false;
+    new_rt_param->played = -1;
+    atomic_init(&new_rt_param->ui_played, NAN);
 
     new_ui_param->val = val;
     new_ui_param->min_val = min;
@@ -513,13 +600,16 @@ void params_container_resync(PRM_CONTAIN *param_container,
         }
         if (still_present)
             continue;
-        param_owner_index_remove(param_container,
-                                 param_container->rt_params[val_id]->owner_id,
-                                 (int)val_id);
+        PRM_PARAM_RT *gone = param_container->rt_params[val_id];
+        param_index_remove(&param_container->owner_index, gone->owner_id,
+                           (int)val_id);
+        param_index_remove(&param_container->uid_index, cur_uid, (int)val_id);
+        while (gone->played >= 0)
+            param_played_unlink(param_container, &gone->played);
         intern_set_slot(&param_container->keys,
                         param_container->ui_params[val_id]->key,
                         INTERN_SLOT_NONE);
-        free(param_container->rt_params[val_id]);
+        free(gone);
         param_container->rt_params[val_id] = NULL;
         free(param_container->ui_params[val_id]);
         param_container->ui_params[val_id] = NULL;
@@ -707,28 +797,33 @@ void param_msgs_process(PRM_CONTAIN *param_container, unsigned int rt_params) {
                 param_container->rt_params[cur_bit.val_id];
             if (!cur_param || cur_param->uid != cur_bit.uid)
                 continue;
-            // val kept inside it - the ui's clamped value, if it changed,
-            // follows as its own message
-            if (cur_bit.kind == PARAM_MSG_RANGE) {
-                cur_param->min_val = cur_bit.range.min_val;
-                cur_param->max_val = cur_bit.range.max_val;
-                cur_param->val = param_clamp(cur_param->val, cur_param->min_val,
-                                             cur_param->max_val);
-                continue;
-            }
             if (cur_bit.kind == PARAM_MSG_COOKIE) {
                 cur_param->cookie = cur_bit.cookie;
                 continue;
             }
-            if (cur_bit.from_owner) {
+            bool played = cur_param->played >= 0;
+            PARAM_T owner_has = param_played_value(param_container, cur_param);
+            if (cur_bit.kind == PARAM_MSG_RANGE) {
+                // val kept inside it - the ui's clamped value, if it changed,
+                // follows as its own message
+                cur_param->min_val = cur_bit.range.min_val;
+                cur_param->max_val = cur_bit.range.max_val;
+                cur_param->val = param_clamp(cur_param->val, cur_param->min_val,
+                                             cur_param->max_val);
+            } else if (cur_bit.from_owner) {
                 // a ui change not yet sent to the owner wins over the older
-                // value the owner reported
-                if (cur_param->val_changed == 0)
+                // value the owner reported. Of a played param the mark can be
+                // the sources', so there the last one counts
+                if (played || cur_param->val_changed == 0)
                     cur_param->val = cur_bit.param_value;
-                continue;
+                owner_has = cur_bit.param_value;
+            } else {
+                cur_param->val = cur_bit.param_value;
+                if (!played)
+                    cur_param->val_changed = 1;
             }
-            cur_param->val = cur_bit.param_value;
-            cur_param->val_changed = 1;
+            if (played)
+                param_played_update(param_container, cur_param, owner_has);
         } else {
             if ((unsigned int)cur_bit.val_id >=
                 param_container->num_of_params_ui)
@@ -776,6 +871,8 @@ int param_set_value_rt(PRM_CONTAIN *param_container, int val_id,
     PARAM_T new_val =
         param_clamp(set_to, cur_param->min_val, cur_param->max_val);
     cur_param->val = new_val;
+    if (cur_param->played >= 0)
+        param_played_update(param_container, cur_param, new_val);
     // only send the change to the other side if the value actually changed.
     // val_changed stays as is - this value came from the owner
     if (new_val != prev_val &&
@@ -808,6 +905,68 @@ void param_rt_resend(PRM_CONTAIN *param_container) {
         if (!param_rt_send(param_container, (int)i, cur_param))
             return;
     }
+}
+
+int param_control_rt(PRM_CONTAIN *param_container, const CONTROL_REC *rec) {
+    if (!param_container || !param_container->played || !rec)
+        return -1;
+    if (rec->kind != CONTROL_RELEASE && !isfinite(rec->value))
+        return -1;
+    int val_id = param_find_uid(param_container, rec->param);
+    if (val_id == -1)
+        return -1;
+    PRM_PARAM_RT *cur_param = param_container->rt_params[val_id];
+    PRM_PLAYED *played = param_container->played;
+    PARAM_T owner_has = param_played_value(param_container, cur_param);
+
+    // the source's entry, or the list's end
+    int *link = &cur_param->played;
+    while (*link >= 0 && (played[*link].source_tag != rec->source_tag ||
+                          played[*link].source_uid != rec->source_uid))
+        link = &played[*link].next;
+    if (rec->kind == CONTROL_RELEASE) {
+        if (*link < 0)
+            return -1;
+        param_played_unlink(param_container, link);
+    } else {
+        if (*link < 0) {
+            int idx = param_container->played_free;
+            if (idx < 0) {
+                atomic_fetch_add(&param_container->played_refused, 1);
+                return -1;
+            }
+            param_container->played_free = played[idx].next;
+            played[idx] = (PRM_PLAYED){.source_tag = rec->source_tag,
+                                       .source_uid = rec->source_uid,
+                                       .next = -1};
+            *link = idx;
+        }
+        played[*link].kind = rec->kind;
+        played[*link].value = rec->value;
+    }
+    param_played_update(param_container, cur_param, owner_has);
+    return val_id;
+}
+
+bool param_get_played(PRM_CONTAIN *param_container, int val_id, PARAM_T *out) {
+    if (!param_container || val_id < 0 ||
+        (unsigned int)val_id >= param_container->num_of_params_ui)
+        return false;
+    if (!param_container->rt_params[val_id])
+        return false;
+    PARAM_T val = atomic_load_explicit(
+        &param_container->rt_params[val_id]->ui_played, memory_order_relaxed);
+    if (isnan(val))
+        return false;
+    if (out)
+        *out = val;
+    return true;
+}
+
+uint32_t param_played_refused_take(PRM_CONTAIN *param_container) {
+    if (!param_container)
+        return 0;
+    return atomic_exchange(&param_container->played_refused, 0);
 }
 
 // store a ui param's new value; if it changed, mark it. Then send the rt side
@@ -1002,27 +1161,13 @@ uint32_t param_get_owner_id(PRM_CONTAIN *param_container, int val_id,
 int param_find_uid(PRM_CONTAIN *param_container, uint32_t uid) {
     if (!param_container)
         return -1;
-    // uid is identical on both sides once param_add_param sets it - checking
-    // the ui side alone is sufficient, nothing on the rt side has ever
-    // needed to resolve a uid it doesn't already have a val_id for. 
-    for (unsigned int i = 0; i < param_container->num_of_params_ui; i++) {
-        if (!param_container->ui_params[i])
-            continue;
-        if (param_container->ui_params[i]->uid == uid)
-            return (int)i;
-    }
-    return -1;
+    return param_index_find(&param_container->uid_index, uid);
 }
 
 int param_find_owner_id(PRM_CONTAIN *param_container, uint32_t owner_id) {
     if (!param_container)
         return -1;
-    // val_ids are never negative, so -1 lands on owner_id's lowest val_id
-    unsigned int pos = param_owner_index_lower(param_container, owner_id, -1);
-    if (pos >= param_container->owner_index_count ||
-        param_container->owner_index[pos].owner_id != owner_id)
-        return -1;
-    return param_container->owner_index[pos].val_id;
+    return param_index_find(&param_container->owner_index, owner_id);
 }
 
 const char *param_get_key(PRM_CONTAIN *param_container, int val_id) {
@@ -1091,7 +1236,7 @@ PARAM_T param_get_value(PRM_CONTAIN *param_container, int val_id,
         // when returning the value we mark this param as no longer changed -
         // only the rt side tracks this (see PRM_PARAM_RT's doc comment)
         cur_param->val_changed = 0;
-        PARAM_T raw_val = cur_param->val;
+        PARAM_T raw_val = param_played_value(param_container, cur_param);
         if (param_container->user_data.build_value)
             return param_container->user_data.build_value(
                 param_container->user_data.user_data, val_id, raw_val,
@@ -1511,7 +1656,9 @@ void param_clean_param_container(PRM_CONTAIN *param_container) {
                 free(param_container->categories[i]);
         free(param_container->categories);
     }
-    free(param_container->owner_index);
+    free(param_container->owner_index.entries);
+    free(param_container->uid_index.entries);
+    free(param_container->played);
     intern_clean(&param_container->keys);
     free(param_container->user_table);
     intern_clean(&param_container->user_names);

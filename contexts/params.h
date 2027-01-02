@@ -1,6 +1,7 @@
 #pragma once
 #include "../structs.h"
 #include "../types.h"
+#include "../util_funcs/control_buf.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -49,6 +50,9 @@ enum paramFlags {
 // intern), so a whole CLAP module path (CLAP_PATH_SIZE) fits in one segment
 #define MAX_CATEGORY_SEGMENT 1024
 
+// {param, source} pairs one container plays at a time, see param_control_rt
+#define PARAM_PLAYED_MAX 128
+
 // struct that holds the parameters
 typedef struct _params_container PRM_CONTAIN;
 
@@ -63,6 +67,8 @@ typedef struct _params_container PRM_CONTAIN;
 // label, anything). May be NULL, in which case param_get_value_as_string
 // formats the value as a plain number, decimals from the param's increment.
 // Use only on [main-thread]
+// control_in: the owner has a control in, whose records it gives to
+// param_control_rt
 typedef struct _params_cont_user_data {
     void *user_data;
     PARAM_T (*build_value)(const void *user_data, int val_id, PARAM_T raw_val,
@@ -70,6 +76,7 @@ typedef struct _params_cont_user_data {
     unsigned int (*val_to_string)(const void *user_data, int val_id,
                                   PARAM_T value, char *ret_string,
                                   uint32_t string_len);
+    bool control_in;
 } PRM_CONT_USER_DATA;
 
 // initializes an empty parameter container (0 params) with the given owner
@@ -131,7 +138,7 @@ typedef struct _params_resync_item {
 // reconciles the container against new_params[], the owner's current full
 // param list, matched by uid, not position:
 //   - existing val_id whose uid is missing from new_params -> removed
-//     (freed, slot set to NULL, never shifted
+//     (freed, slot set to NULL, never shifted). Nothing plays it any more
 //   - new_params[] entry with no existing match -> added via param_add_
 //     param.
 //   - new_params[] entry that already exists -> left untouched (a
@@ -200,6 +207,8 @@ void param_msgs_process(PRM_CONTAIN *param_container, unsigned int rt_params);
 // the JACK transport). Always a direct "set to this value" if the clamped
 // result actually changed, sends that final value across to the ui side. Does
 // not mark the param changed, so the owner is not sent its own value back.
+// While a source plays the param this sets the base (see param_control_rt) and
+// marks it, so the owner is sent the played value again.
 // Returns -1 on error, including a full rt_to_ui queue - the rt side still
 // has the value then, and param_rt_resend sends it later.
 int param_set_value_rt(PRM_CONTAIN *param_container, int val_id,
@@ -247,9 +256,8 @@ void *param_cookie_return_rt(PRM_CONTAIN *param_container, int val_id);
 uint32_t param_get_uid(PRM_CONTAIN *param_container, int val_id,
                        unsigned int rt_params);
 
-// find the val_id whose uid matches on the ui side, -1 if not found. ui-only
-//- nothing on the rt side has ever needed to resolve a uid it doesn't
-// already have a val_id for.
+// find the val_id whose uid matches, -1 if not found. A binary search, safe on
+// either side, as param_find_owner_id
 int param_find_uid(PRM_CONTAIN *param_container, uint32_t uid);
 
 // find the val_id whose owner_id matches, -1 if not found. The lowest val_id
@@ -286,7 +294,8 @@ PARAM_T param_get_max(PRM_CONTAIN *param_container, int val_id);
 
 // get the parameter value for whichever side rt_params selects, run through
 // the owner's build_value callback if one is registered (see
-// PRM_CONT_USER_DATA), otherwise the raw stored value. 
+// PRM_CONT_USER_DATA), otherwise the raw stored value. The rt side's is the
+// played value, the ui side's always the base (see param_control_rt).
 // Also clears "was this parameter changed".
 PARAM_T param_get_value(PRM_CONTAIN *param_container, int val_id,
                         unsigned int rt_params);
@@ -303,15 +312,43 @@ PARAM_T param_get_raw_value(PRM_CONTAIN *param_container, int val_id);
 const char *param_get_value_as_string(PRM_CONTAIN *param_container,
                                       int val_id, PARAM_T value);
 
-// check if the ui side changed this param's value since param_get_value(...,
-// 1) last read it - rt-only. Used to decide whether an external protocol (a
-// CLAP/LV2 event, a JACK transport update) still needs to be told about this
-// param. Values from the owner itself (param_set_value_rt,
-// Operation_SyncValue) never mark it.
+// check if the ui side or a source that plays it (param_control_rt) changed
+// this param's value since param_get_value(..., 1) last read it - rt-only.
+// Used to decide whether an external protocol (a CLAP/LV2 event, a JACK
+// transport update) still needs to be told about this param. Values from the
+// owner itself (param_set_value_rt, Operation_SyncValue) mark it only when a
+// source plays another one.
 int param_get_if_changed_rt(PRM_CONTAIN *param_container, int val_id);
 // check if any parameter's rt-side value has changed - see
 // param_get_if_changed_rt.
 int param_get_if_any_changed_rt(PRM_CONTAIN *param_container);
+
+// PLAYED VALUES
+// --------------------------------------------------------------------------
+// A param's own value, set by the user or the owner, is its base. Sources
+// (CONTROL_REC.source_*) can play the param over it: the played value is the
+// set that started last, or the base without one, + every offset, kept in the
+// param's range. Only the rt side reads it; the ui, songs and undo keep the
+// base. A new base is heard at once under offsets, under a set once that one is
+// released.
+
+// [audio-thread] take one record of the owner's control in, in frame order. Its
+// source starts to play the param with its first set or offset, keeps its place
+// with the later ones and ends with a release. Marks the param changed if the
+// played value did. Returns the param's val_id, -1 when nothing was taken: a
+// param of another container, a release of what the source does not play, a
+// value that is not finite, no control_in, or a source past PARAM_PLAYED_MAX
+int param_control_rt(PRM_CONTAIN *param_container, const CONTROL_REC *rec);
+
+// whether a source plays the param, and its played value to out (may be NULL):
+// raw, as param_get_raw_value. Of the last cycle the owner ran, so polled and
+// never a change for param_changed_take. [main-thread] only
+bool param_get_played(PRM_CONTAIN *param_container, int val_id, PARAM_T *out);
+
+// records refused since the last call because PARAM_PLAYED_MAX pairs play
+// already, for the owner to log. [main-thread] only
+uint32_t param_played_refused_take(PRM_CONTAIN *param_container);
+// --------------------------------------------------------------------------
 
 // return the owner's whole flags bitmask (see enum paramFlags), 0 on error -
 // ui-only. A user hidden is not in it, see param_is_hidden

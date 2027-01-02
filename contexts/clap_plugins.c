@@ -972,10 +972,9 @@ static int clap_plug_params_create(CLAP_PLUG_INFO *plug_data, int id) {
     if (!plug->plug_inst)
         return -1;
 
-    PRM_CONT_USER_DATA container_user_data;
-    container_user_data.user_data = (void *)plug;
-    container_user_data.build_value = NULL;
-    container_user_data.val_to_string = clap_plug_params_value_to_text;
+    PRM_CONT_USER_DATA container_user_data = {
+        .user_data = (void *)plug,
+        .val_to_string = clap_plug_params_value_to_text};
     plug->plug_params = params_init_param_container(&container_user_data);
     if (!plug->plug_params)
         return -1;
